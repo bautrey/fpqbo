@@ -127,6 +127,36 @@ def test_failure_inside_save_after_the_request_is_a_500(monkeypatch, method, cls
     assert err.status_code == 500, err.detail
 
 
+@pytest.mark.parametrize("code", [10000, 0])
+def test_sdk_error_with_no_fault_read_is_unconfirmed(monkeypatch, code):
+    # The SDK raises the bare class with 10000 for an HTTP error page or
+    # unreadable JSON, and with 0 for its own local errors. No Fault was
+    # read, so the create may have booked: the caller must re-read, not retry.
+    from quickbooks.exceptions import QuickbooksException
+
+    def save(self, qb=None, request_id=None):
+        raise QuickbooksException("Error reading json response", code, "502")
+
+    err = _call(monkeypatch, "create_bill", "Bill", {"VendorRef": REF, "Line": [{"Amount": 1}]}, save)
+
+    assert err.status_code == 500
+    assert "Re-read before retrying" in err.detail
+
+
+def test_fault_that_is_not_a_refusal_keeps_its_500(monkeypatch):
+    # A Fault QBO did return, outside the refusal range (here an auth fault),
+    # means QBO answered and nothing booked. It keeps the plain 500.
+    from quickbooks.exceptions import AuthorizationException
+
+    def save(self, qb=None, request_id=None):
+        raise AuthorizationException("AuthenticationFailed", 100, "token")
+
+    err = _call(monkeypatch, "create_bill", "Bill", {"VendorRef": REF, "Line": [{"Amount": 1}]}, save)
+
+    assert err.status_code == 500
+    assert "Re-read" not in err.detail
+
+
 def test_malformed_payload_before_save_is_still_a_400(monkeypatch):
     saved = []
 

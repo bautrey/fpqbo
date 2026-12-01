@@ -216,9 +216,11 @@ async def _save_new(save: Callable[[], Any], label: str) -> dict[str, Any]:
 
     Callers build the QBO object first, outside this, so a bad payload still
     surfaces as KeyError/TypeError and answers 400. From save() on, the
-    request may have reached QuickBooks: a QuickbooksException is QBO's own
-    answer and passes through for qbo_refusal to classify, and anything else
-    becomes QboWriteUnconfirmed.
+    request may have reached QuickBooks. A Fault QBO returned (any SDK
+    subclass, or the bare class with a code qbo_refusal maps) is QBO's own
+    answer and passes through. The bare class with any other code (10000 for
+    an HTTP error or unreadable JSON, 0 for a local error) carries no Fault,
+    so it is unconfirmed like everything else.
 
     asyncio.to_thread, not _to_thread_with_retry: a create is not idempotent.
     """
@@ -227,13 +229,17 @@ async def _save_new(save: Callable[[], Any], label: str) -> dict[str, Any]:
 
     try:
         return await asyncio.to_thread(_save_and_convert)
-    except QuickbooksException:
-        raise
+    except QuickbooksException as e:
+        if type(e) is not QuickbooksException or qbo_refusal(e) is not None:
+            raise
+        cause = e
     except Exception as e:
-        raise QboWriteUnconfirmed(
-            f"The {label} was sent to QuickBooks and may exist, but its answer "
-            f"could not be read ({type(e).__name__}: {e}). Re-read before retrying."
-        ) from e
+        cause = e
+    raise QboWriteUnconfirmed(
+        f"The {label} create may have reached QuickBooks, so the {label} may "
+        f"exist, but the call failed ({type(cause).__name__}: {cause}). "
+        "Re-read before retrying."
+    ) from cause
 
 
 def _active_clause(active_only: bool) -> str:
