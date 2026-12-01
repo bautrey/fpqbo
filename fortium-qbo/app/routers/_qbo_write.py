@@ -37,7 +37,10 @@ the HTTP method.
 - ``KeyError`` / ``TypeError`` → 400 — a malformed payload (e.g. a Ref missing
                               its ``value`` key) surfacing while the service
                               builds the QBO object is a *client* error, not a
-                              500 "QBO API error".
+                              500 "QBO API error". Creates build before they
+                              save, and ``_save_new`` turns anything raised
+                              from ``save()`` on into ``QboWriteUnconfirmed``,
+                              so these never come from after the write (#89).
 - ``QuickbooksException`` / ``ValidationException`` (exact types, see
   ``qbo_refusal``) → QBO refused the request: 400 ``"QBO refused: <QBO text>"``,
   409 for 5010 (stale SyncToken), 503 for 3001 (throttle). The SDK's other

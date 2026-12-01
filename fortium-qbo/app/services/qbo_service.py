@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import requests.exceptions as requests_exceptions
@@ -200,6 +200,46 @@ def qbo_refusal(e: QuickbooksException) -> HTTPException | None:
         return QboUnavailable(f"QBO throttled the request; retry: {e}")
     status = 409 if e.error_code == 5010 else 400
     return HTTPException(status_code=status, detail=f"QBO refused: {e}")
+
+
+class QboWriteUnconfirmed(Exception):
+    """A create reached save() and then failed on our side, so it may exist (#89).
+
+    Deliberately not a KeyError, TypeError or ValueError: run_qbo_write answers
+    those 400 as a malformed payload, which tells the caller nothing was
+    created. This one falls through to its logged 500.
+    """
+
+
+async def _save_new(save: Callable[[], Any], label: str) -> dict[str, Any]:
+    """Run a create's save() and convert QuickBooks' answer, in one thread hop.
+
+    Callers build the QBO object first, outside this, so a bad payload still
+    surfaces as KeyError/TypeError and answers 400. From save() on, the
+    request may have reached QuickBooks. A Fault QBO returned (any SDK
+    subclass, or the bare class with a code qbo_refusal maps) is QBO's own
+    answer and passes through. The bare class with any other code (10000 for
+    an HTTP error or unreadable JSON, 0 for a local error) carries no Fault,
+    so it is unconfirmed like everything else.
+
+    asyncio.to_thread, not _to_thread_with_retry: a create is not idempotent.
+    """
+    def _save_and_convert() -> dict[str, Any]:
+        return save().to_dict()
+
+    try:
+        return await asyncio.to_thread(_save_and_convert)
+    except QuickbooksException as e:
+        if type(e) is not QuickbooksException or qbo_refusal(e) is not None:
+            raise
+        cause = e
+    except Exception as e:
+        cause = e
+    raise QboWriteUnconfirmed(
+        f"The {label} create may have reached QuickBooks, so the {label} may "
+        f"exist, but the call failed ({type(cause).__name__}: {cause}). "
+        "Re-read before retrying."
+    ) from cause
 
 
 def _active_clause(active_only: bool) -> str:
@@ -1055,7 +1095,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             cust = Customer()
 
             # Simple string/bool fields
@@ -1102,10 +1142,10 @@ class QBOService:
                     ref.name = customer_data[ref_field].get("name")
                     setattr(cust, ref_field, ref)
 
-            return cust.save(qb=client)
+            return cust
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        cust = _build()
+        return await _save_new(lambda: cust.save(qb=client), "customer")
 
     async def create_account(
         self, company_id: int, account_data: dict[str, Any],
@@ -1130,7 +1170,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             acct = Account()
 
             # Simple string fields
@@ -1154,10 +1194,12 @@ class QBOService:
                     ref.name = account_data[ref_field].get("name")
                     setattr(acct, ref_field, ref)
 
-            return acct.save(qb=client, request_id=request_id)
+            return acct
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        acct = _build()
+        return await _save_new(
+            lambda: acct.save(qb=client, request_id=request_id), "account"
+        )
 
     async def create_item(
         self, company_id: int, item_data: dict[str, Any]
@@ -1187,7 +1229,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             item = Item()
 
             # Simple string fields
@@ -1222,10 +1264,10 @@ class QBOService:
                     ref.name = item_data[ref_field].get("name")
                     setattr(item, ref_field, ref)
 
-            return item.save(qb=client)
+            return item
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        item = _build()
+        return await _save_new(lambda: item.save(qb=client), "item")
 
     async def create_vendor(
         self, company_id: int, vendor_data: dict[str, Any],
@@ -1246,7 +1288,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             vnd = Vendor()
 
             # Simple string fields
@@ -1294,10 +1336,12 @@ class QBOService:
                     ref.name = vendor_data[ref_field].get("name")
                     setattr(vnd, ref_field, ref)
 
-            return vnd.save(qb=client, request_id=request_id)
+            return vnd
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        vnd = _build()
+        return await _save_new(
+            lambda: vnd.save(qb=client, request_id=request_id), "vendor"
+        )
 
     async def get_accounts(
         self,
@@ -1599,7 +1643,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             bill = Bill()
 
             for field in (
@@ -1638,10 +1682,10 @@ class QBOService:
 
                 bill.Line.append(line)
 
-            return bill.save(qb=client)
+            return bill
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        bill = _build()
+        return await _save_new(lambda: bill.save(qb=client), "bill")
 
     async def get_payments(
         self,
@@ -1722,7 +1766,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             p = Payment()
             for field in scalar_fields:
                 if field in payment_data:
@@ -1745,12 +1789,10 @@ class QBOService:
                     line.LinkedTxn.append(txn)
                 p.Line.append(line)
 
-            return p.save(qb=client)
+            return p
 
-        # asyncio.to_thread, not _to_thread_with_retry: a create is not
-        # idempotent, and a retried POST could record the payment twice.
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        p = _build()
+        return await _save_new(lambda: p.save(qb=client), "payment")
 
     async def void_payment(
         self, company_id: int, entity_id: int
@@ -1947,7 +1989,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             bp = BillPayment()
             bp.PayType = payment_data.get("PayType", "Check")
             bp.TotalAmt = payment_data["TotalAmt"]
@@ -1995,10 +2037,10 @@ class QBOService:
                     line.LinkedTxn.append(txn)
                 bp.Line.append(line)
 
-            return bp.save(qb=client)
+            return bp
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        bp = _build()
+        return await _save_new(lambda: bp.save(qb=client), "bill payment")
 
     async def void_bill_payment(
         self, company_id: int, entity_id: int
@@ -2264,7 +2306,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             je = JournalEntry()
 
             for field in ("TxnDate", "DocNumber", "PrivateNote"):
@@ -2327,10 +2369,10 @@ class QBOService:
                 line.JournalEntryLineDetail = detail
                 je.Line.append(line)
 
-            return je.save(qb=client)
+            return je
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        je = _build()
+        return await _save_new(lambda: je.save(qb=client), "journal entry")
 
     async def void_journal_entry(
         self, company_id: int, entity_id: int
@@ -2592,7 +2634,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             vc = VendorCredit()
 
             for field in ("TxnDate", "DocNumber", "PrivateNote"):
@@ -2631,10 +2673,12 @@ class QBOService:
 
                 vc.Line.append(line)
 
-            return vc.save(qb=client, request_id=request_id)
+            return vc
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        vc = _build()
+        return await _save_new(
+            lambda: vc.save(qb=client, request_id=request_id), "vendor credit"
+        )
 
     async def delete_vendor_credit(
         self, company_id: int, entity_id: int
@@ -3189,7 +3233,7 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
 
-        def _create():
+        def _build():
             cls = TrackingClass()
             cls.Name = name
             cls.SubClass = sub_class
@@ -3200,10 +3244,10 @@ class QBOService:
                 ref.value = str(parent["value"])
                 ref.name = parent.get("name")
                 cls.ParentRef = ref
-            return cls.save(qb=client)
+            return cls
 
-        result = await asyncio.to_thread(_create)
-        return result.to_dict()
+        cls = _build()
+        return await _save_new(lambda: cls.save(qb=client), "class")
 
     # -------------------------------------------------------------------------
     # CustomerType
