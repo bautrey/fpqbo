@@ -22,7 +22,7 @@
 | Could / Won't | 0 |
 | AC coverage | 9/9 requirements (100%) |
 | Risk flags | 4 |
-| Dependencies | 7 |
+| Dependencies | 8 edges |
 | Constitution compliance | passed |
 | Open clarifications | 1 (CDC limits, measured in the TRD) |
 
@@ -39,7 +39,7 @@ That is a correctness problem wearing a performance problem's clothes, and it is
 ## Who feels it
 
 - **gbrain's `spend` and `qbo` adapters** — existing consumers (confirmed by Burke 2026-12-05), which refuse a non-array response body. The local gbrain checkout does not reference this service, so their client is not in that tree.
-- **Every other caller of the list endpoints** — payouts, talent, PartnerConnect, pipeline and FortiumHermes (the key table in `CLAUDE.md`) all read a bare JSON array too. Together with gbrain, that constrains every option here.
+- **Every other caller of the list endpoints** — pipeline, fortiumtax, FortiumHermes, PartnerConnect and payouts (the key table in `CLAUDE.md`), plus talent (its own key since 2026-11-24), all read a bare JSON array too. Together with gbrain, that constrains every option here.
 - **Will Baccich's KPI site** — a new read-only consumer replacing CData. Its guide currently instructs him to pull journal entries in full nightly or filter client-side on the `MetaData.LastUpdatedTime` each row carries. That paragraph exists because the server cannot answer the question.
 - **Whoever maintains this service** — today the honest advice to any new consumer is "pull everything and diff it yourself".
 
@@ -216,4 +216,4 @@ Recorded: **Constitution compliance: passed**.
 - REQ-005 names the full paging header set as shipped (`X-Next-Offset`, `X-Result-Count`, `X-Result-Offset` added) and keeps #44's rule that a contradicting COUNT is discarded.
 - Added REQ-009 (Must). The SDK's `qb_datetime_format` drops `tzinfo`, so timestamps need an explicit offset, and a value without one is refused.
 - The gbrain consumer claim could not be verified locally. "Who feels it" now names the callers in the key table, and the gbrain question is clarification 5.
-- REQ-007's `date_bound` claim was re-checked: it still truncates to the day (`qbo_query.py:174`). The SDK still exposes `quickbooks.cdc.change_data_capture`. Readiness re-scored at 4.25, unchanged: REQ-009 closes a gap but adds one open question.
+- REQ-007's `date_bound` claim was re-checked: it still truncates to the day (`qbo_query.py:175`). The SDK still exposes `quickbooks.cdc.change_data_capture`. Readiness re-scored at 4.25, unchanged: REQ-009 closes a gap but adds one open question.
