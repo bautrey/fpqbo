@@ -48,7 +48,7 @@ jobs:
       - name: requirements.txt is compiled from requirements.in
         run: |
           python -m pip install uv==0.10.4
-          uv pip compile requirements.in -o requirements.txt --python-version 3.11 --no-header --quiet
+          uv pip compile requirements.in -o requirements.txt --python-version 3.11 --python-platform linux --no-header --quiet
           git diff --exit-code requirements.txt
 
       - name: Install dependencies

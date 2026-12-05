@@ -1,8 +1,10 @@
 # Direct dependencies. requirements.txt is compiled from this file with exact
 # pins for every package, transitive ones included, so Dependabot and osv see
-# what the image installs. After editing this file, regenerate it with:
-#   uv pip compile requirements.in -o requirements.txt --python-version 3.11
-# (3.11 matches the Dockerfile's base image.)
+# what the image installs. After editing this file, regenerate it from this
+# directory (relative paths, so the annotations match CI's check):
+#   uv pip compile requirements.in -o requirements.txt --python-version 3.11 --python-platform linux --no-header
+# 3.11 and linux match the Dockerfile's base image. Compiling for the host
+# platform instead drops Linux-only packages such as greenlet.
 
 # Core
 # Web stack pinned to exact versions: unpinned ranges let a fresh Render build
