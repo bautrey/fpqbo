@@ -6,10 +6,10 @@
 **Project:** fortium-qbo
 **Date:** 2026-09-21 (refined 2026-12-05)
 **Status:** Draft
-**Version:** 1.0.1
+**Version:** 1.0.2
 **Scale Depth:** LIGHT
 **Total Requirements:** 9
-**Readiness Score:** 4.25
+**Readiness Score:** 4.5
 
 ---
 
@@ -24,7 +24,7 @@
 | Risk flags | 4 |
 | Dependencies | 7 |
 | Constitution compliance | passed |
-| Open clarifications | 5 |
+| Open clarifications | 1 (CDC limits, measured in the TRD) |
 
 ---
 
@@ -38,7 +38,8 @@ That is a correctness problem wearing a performance problem's clothes, and it is
 
 ## Who feels it
 
-- **Every current caller of the list endpoints** — payouts, talent, PartnerConnect, pipeline and FortiumHermes (the key table in `CLAUDE.md`) all read a bare JSON array, which constrains every option here. The original draft named gbrain's `spend` and `qbo` adapters as consumers that refuse a non-array body; the local gbrain checkout has no reference to this service as of 2026-12-05. [NEEDS CLARIFICATION: is gbrain still a consumer of fpqbo, or should it be dropped from this list?]
+- **gbrain's `spend` and `qbo` adapters** — existing consumers (confirmed by Burke 2026-12-05), which refuse a non-array response body. The local gbrain checkout does not reference this service, so their client is not in that tree.
+- **Every other caller of the list endpoints** — payouts, talent, PartnerConnect, pipeline and FortiumHermes (the key table in `CLAUDE.md`) all read a bare JSON array too. Together with gbrain, that constrains every option here.
 - **Will Baccich's KPI site** — a new read-only consumer replacing CData. Its guide currently instructs him to pull journal entries in full nightly or filter client-side on the `MetaData.LastUpdatedTime` each row carries. That paragraph exists because the server cannot answer the question.
 - **Whoever maintains this service** — today the honest advice to any new consumer is "pull everything and diff it yourself".
 
@@ -55,14 +56,14 @@ CDC is the fast path. `changed_since` is the one that is always available.
 ## Goals
 
 1. Incremental sync becomes possible at all, including edits to old records.
-2. Journal entries stops being a 2,681-row nightly pull.
+2. Journal entries stops being a full nightly pull (2,767 rows today).
 3. Will's KPI site syncs without client-side filtering.
 4. One uniform contract: every list endpoint answers "what changed since T".
 
 ## Non-goals
 
 - Changing the response body shape. It stays a bare JSON array (every current caller reads one), exactly as the paging work left it.
-- Deletions. CDC reports them and a `WHERE` filter cannot; how a consumer learns about a deleted row is out of scope here and needs its own decision.
+- Deletions on the per-endpoint filter. A deleted row is not there for `changed_since` to match, so only `/api/changes` reports deletions (REQ-001, AC-001-3), and the guide says so (AC-008-2).
 - Replacing `start_date` / `end_date`. Those answer a reporting question and keep their current meaning.
 
 ---
@@ -78,13 +79,15 @@ CDC is the fast path. `changed_since` is the one that is always available.
 
 - AC-001-1: Given a company with an invoice edited at 14:20 and nothing else touched, when a caller requests `since=2026-09-18T14:00:00`, then the response contains that invoice and no unedited records.
 - AC-001-2: Given a `since` value outside the window QuickBooks accepts, when the request is made, then the response carries QuickBooks' own refusal rather than an empty result that looks like "nothing changed". [RISK: an empty 200 here is indistinguishable from a genuine no-change answer, which is the failure Article II names]
+- AC-001-3: Given an invoice deleted at 14:20, when a caller requests `since=2026-09-18T14:00:00Z`, then the response reports that invoice's deletion, marked as deleted, using QuickBooks' own deleted status rather than omitting it.
 
 ### REQ-002: The caller chooses which entity types to ask about
 **Priority:** Should · **Complexity:** Low
 
-`GET /api/changes` accepts an `entities` parameter naming the types to include, defaulting to the set CDC supports. [NEEDS CLARIFICATION: should the default be every CDC-supported entity, or the narrower set this service already exposes as list endpoints?]
+`GET /api/changes` accepts an `entities` parameter naming the types to include, defaulting to the CDC-supported types this service already exposes as list endpoints (Burke, 2026-12-05), so a caller only receives shapes it can also re-read one by one. A type outside that set is returned only when the caller names it.
 
 - AC-002-1: Given `entities=Invoice,Bill`, when the request is made, then only those two types appear in the response and other changed types are absent.
+- AC-002-2: Given no `entities` parameter, when the request is made, then every type in the response has a list endpoint in this service.
 
 ### REQ-003: The response says which timestamp to use next
 **Priority:** Must · **Complexity:** Low
@@ -126,7 +129,8 @@ The existing parameters are untouched and continue to filter `TxnDate` where a t
 `changed_since` compares at timestamp precision. `app/utils/qbo_query.date_bound` currently truncates to a day — `date_bound("MetaData.LastUpdatedTime", ">=", datetime(2026,9,18,14,32,7))` emits `>= '2026-09-18'` — so a sync running at 14:32 would re-pull everything edited since midnight on every run.
 
 - AC-007-1: Given `changed_since=2026-09-18T14:32:07`, when the query reaches QuickBooks, then the emitted clause carries the time component and not just the date.
-- AC-007-2: Given a record edited at 09:00 and a `changed_since` of 14:00 the same day, when the caller filters, then that record is absent. [NEEDS CLARIFICATION: is extending `date_bound` acceptable, or should a separate `timestamp_bound` be added so the existing day-precision callers are provably untouched?]
+- AC-007-2: Given a record edited at 09:00 and a `changed_since` of 14:00 the same day, when the caller filters, then that record is absent.
+- AC-007-3: Given the existing `start_date` / `end_date` callers, when the timestamp work lands, then the clauses they emit are byte-identical to today's. Whether that comes from extending `date_bound` or from a separate builder is the TRD's decision.
 
 ### REQ-009: A timestamp always says which timezone it is in
 **Priority:** Must · **Complexity:** Low
@@ -142,6 +146,7 @@ The existing parameters are untouched and continue to filter `TxnDate` where a t
 The API guide states when to use `/api/changes` and when to use `changed_since`, and reissues the section that currently tells a consumer to filter client-side.
 
 - AC-008-1: Given the reissued guide, when a reader looks for how to sync incrementally, then the answer names `/api/changes` first and does not instruct client-side filtering.
+- AC-008-2: Given the reissued guide, when a reader looks up `changed_since`, then it states that deletions never appear there and points to `/api/changes` for them.
 
 ---
 
@@ -149,14 +154,14 @@ The API guide states when to use `/api/changes` and when to use `changed_since`,
 
 | REQ | Description | Priority | Complexity | ACs |
 |---|---|---|---|---|
-| REQ-001 | One call returns everything changed since T | Must | Medium | 2 |
-| REQ-002 | Caller chooses entity types | Should | Low | 1 |
+| REQ-001 | One call returns everything changed since T, deletions included | Must | Medium | 3 |
+| REQ-002 | Caller chooses entity types | Should | Low | 2 |
 | REQ-003 | Response carries the next watermark | Must | Low | 2 |
 | REQ-004 | Every list endpoint accepts `changed_since` | Must | Medium | 2 |
 | REQ-005 | `changed_since` composes with paging | Must | Medium | 1 |
 | REQ-006 | `start_date`/`end_date` still mean TxnDate | Must | Low | 1 |
-| REQ-007 | Timestamp precision, not day | Must | Medium | 2 |
-| REQ-008 | Both mechanisms documented against each other | Should | Low | 1 |
+| REQ-007 | Timestamp precision, not day | Must | Medium | 3 |
+| REQ-008 | Both mechanisms documented against each other | Should | Low | 2 |
 | REQ-009 | Timestamps carry an explicit offset | Must | Low | 2 |
 
 ## Dependency map
@@ -172,21 +177,19 @@ The API guide states when to use `/api/changes` and when to use `changed_since`,
 
 ## Open clarifications
 
-1. REQ-002 — default entity set for `/api/changes`: everything CDC supports, or only what this service already lists?
-2. REQ-007 — extend `date_bound`, or add a separate `timestamp_bound` so existing day-precision callers are provably untouched?
-3. CDC's real lookback window and supported entity list are **not yet measured**. Both were taken from Intuit's documentation reputationally, not verified against a live call. Constitution Article VII says to state that rather than assert it. This should be settled in the TRD.
-4. Deletions are a non-goal here, but CDC reports them and a `WHERE` filter cannot — so the two mechanisms genuinely differ in what they can tell a caller. Whether that gap needs closing is undecided.
-5. Who feels it — is gbrain still a consumer of fpqbo? Its local checkout has no reference to this service as of 2026-12-05.
+Settled 2026-12-05: the REQ-002 default (the types this service lists), deletions (`/api/changes` reports them), gbrain (still a consumer), and `date_bound` versus a new builder (the TRD decides, under AC-007-3).
+
+1. CDC's real lookback window and supported entity list are **not yet measured**. Both were taken from Intuit's documentation reputationally, not verified against a live call. Constitution Article VII says to state that rather than assert it. The TRD measures them with a live call against sandbox company 5 before any design depends on them.
 
 ## Readiness scorecard
 
 | Dimension | Score | Note |
 |---|---|---|
-| Completeness | 4 | Both mechanisms covered; deletion semantics deliberately out of scope |
+| Completeness | 5 | Both mechanisms covered; deletions reported by `/api/changes` and documented as absent from `changed_since` |
 | Testability | 5 | Every AC is a request/response assertion; REQ-006's is a single record observed two ways |
 | Clarity | 4 | Two mechanisms could read as redundant without the "fast path / always works" framing |
 | Feasibility | 4 | CDC is already in the SDK; the unknown is its lookback window, flagged as clarification 3 |
-| **Overall** | **4.25** | **PASS** |
+| **Overall** | **4.5** | **PASS** |
 
 ## Constitution compliance
 
@@ -199,6 +202,14 @@ The API guide states when to use `/api/changes` and when to use `changed_since`,
 Recorded: **Constitution compliance: passed**.
 
 ## Changelog
+
+**1.0.2 (2026-12-05), refine-prd interview pass.** Burke's answers:
+- REQ-002: `/api/changes` defaults to the CDC types this service already lists (AC-002-2 added).
+- Deletions move from non-goal to REQ-001: `/api/changes` reports them (AC-001-3). The guide states that `changed_since` never shows them (AC-008-2).
+- gbrain stays listed as a consumer.
+- `date_bound` versus a new builder goes to the TRD, constrained by AC-007-3 (existing clauses byte-identical).
+- Open clarifications: 1, CDC's lookback and entity list, which the TRD measures.
+- Readiness: Completeness 5 (deletions now covered), Testability 5, Clarity 4, Feasibility 4, overall 4.5 (was 4.25).
 
 **1.0.1 (2026-12-05), refine-prd foreman pass.** Facts re-derived against main at a07baaa and production:
 - `/api/purchases/` also filters `TxnDate` now, so four endpoints take `start_date` / `end_date`, not three.
