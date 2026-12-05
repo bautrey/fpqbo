@@ -40,6 +40,15 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'fortium-qbo/requirements-dev.txt'
 
+      # requirements.txt is compiled from requirements.in. uv keeps the pins
+      # already in the output file, so this only changes it when someone edited
+      # requirements.in without recompiling, and the diff fails the job.
+      - name: requirements.txt is compiled from requirements.in
+        run: |
+          python -m pip install uv==0.10.4
+          uv pip compile requirements.in -o requirements.txt --python-version 3.11 --no-header --quiet
+          git diff --exit-code requirements.txt
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
