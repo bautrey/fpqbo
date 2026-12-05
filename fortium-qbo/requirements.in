@@ -1,0 +1,49 @@
+# Direct dependencies. requirements.txt is compiled from this file with exact
+# pins for every package, transitive ones included, so Dependabot and osv see
+# what the image installs. After editing this file, regenerate it from this
+# directory (relative paths, so the annotations match CI's check):
+#   uv pip compile requirements.in -o requirements.txt --python-version 3.11 --python-platform linux --no-header
+# 3.11 and linux match the Dockerfile's base image. Compiling for the host
+# platform instead drops Linux-only packages such as greenlet.
+
+# Core
+# Web stack pinned to exact versions: unpinned ranges let a fresh Render build
+# pull a newer Starlette whose changed TemplateResponse signature 500'd the
+# admin UI (June 2026). Pin fastapi + its starlette dep + uvicorn so redeploys
+# are reproducible. Bump deliberately, not by surprise-on-rebuild.
+fastapi==0.135.1
+starlette==0.52.1
+uvicorn[standard]==0.41.0
+
+# Database
+# Upper bound is load-bearing, not tidiness. SQLAlchemy 2.1 changed the default
+# DBAPI for a bare `postgresql://` URL from psycopg2 to psycopg (v3), so the
+# first Render build after 2.1.1 shipped (2026-09-29) died on
+# `ModuleNotFoundError: No module named 'psycopg'` before app.main finished
+# importing. app/database.py now names psycopg2 in the URL so the choice does
+# not depend on this default; the bound keeps a major bump from arriving
+# unreviewed on a rebuild anyway. Lift it deliberately, with the driver.
+sqlalchemy>=2.0.0,<2.1
+alembic>=1.13.0
+psycopg2-binary>=2.9.0  # PostgreSQL driver (see the sqlalchemy bound above)
+
+# Configuration
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+
+# Web
+python-multipart>=0.0.6
+jinja2>=3.1.0
+itsdangerous>=2.1.0
+
+# QuickBooks SDK
+python-quickbooks>=0.9.0
+intuit-oauth>=1.2.0
+
+# HTTP clients
+httpx>=0.26.0
+authlib>=1.3.0
+# requests is pulled in transitively by python-quickbooks; declared directly
+# because qbo_service imports requests.exceptions to classify raw network
+# (connect/read-timeout) errors for transient-retry.
+requests>=2.31.0

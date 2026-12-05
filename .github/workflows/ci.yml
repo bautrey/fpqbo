@@ -33,12 +33,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.13
+      # 3.11 is the Dockerfile's base image and the target requirements.txt is
+      # compiled for, so CI tests the stack that ships (#28).
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.11'
           cache: 'pip'
           cache-dependency-path: 'fortium-qbo/requirements-dev.txt'
+
+      # requirements.txt is compiled from requirements.in. uv keeps the pins
+      # already in the output file, so this only changes it when someone edited
+      # requirements.in without recompiling, and the diff fails the job.
+      - name: requirements.txt is compiled from requirements.in
+        run: |
+          python -m pip install uv==0.10.4
+          uv pip compile requirements.in -o requirements.txt --python-version 3.11 --python-platform linux --no-header --quiet
+          git diff --exit-code requirements.txt
 
       - name: Install dependencies
         run: |
