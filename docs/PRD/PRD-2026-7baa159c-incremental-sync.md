@@ -77,7 +77,7 @@ CDC is the fast path. `changed_since` is the one that is always available.
 
 `GET /api/changes?company_id={id}&since={timestamp}` returns the entities QuickBooks reports as changed since `since`, grouped by entity type. Backed by the SDK's `change_data_capture`.
 
-- AC-001-1: Given a company with an invoice edited at 14:20 and nothing else touched, when a caller requests `since=2026-09-18T14:00:00`, then the response contains that invoice and no unedited records.
+- AC-001-1: Given a company with an invoice edited at 14:20 and nothing else touched, when a caller requests `since=2026-09-18T14:00:00Z`, then the response contains that invoice and no unedited records.
 - AC-001-2: Given a `since` value outside the window QuickBooks accepts, when the request is made, then the response carries QuickBooks' own refusal rather than an empty result that looks like "nothing changed". [RISK: an empty 200 here is indistinguishable from a genuine no-change answer, which is the failure Article II names]
 - AC-001-3: Given an invoice deleted at 14:20, when a caller requests `since=2026-09-18T14:00:00Z`, then the response reports that invoice's deletion, marked as deleted, using QuickBooks' own deleted status rather than omitting it.
 
@@ -128,7 +128,7 @@ The existing parameters are untouched and continue to filter `TxnDate` where a t
 
 `changed_since` compares at timestamp precision. `app/utils/qbo_query.date_bound` currently truncates to a day — `date_bound("MetaData.LastUpdatedTime", ">=", datetime(2026,9,18,14,32,7))` emits `>= '2026-09-18'` — so a sync running at 14:32 would re-pull everything edited since midnight on every run.
 
-- AC-007-1: Given `changed_since=2026-09-18T14:32:07`, when the query reaches QuickBooks, then the emitted clause carries the time component and not just the date.
+- AC-007-1: Given `changed_since=2026-09-18T14:32:07Z`, when the query reaches QuickBooks, then the emitted clause carries the time component and not just the date.
 - AC-007-2: Given a record edited at 09:00 and a `changed_since` of 14:00 the same day, when the caller filters, then that record is absent.
 - AC-007-3: Given the existing `start_date` / `end_date` callers, when the timestamp work lands, then the clauses they emit are byte-identical to today's. Whether that comes from extending `date_bound` or from a separate builder is the TRD's decision.
 
@@ -188,15 +188,14 @@ Settled 2026-12-05: the REQ-002 default (the types this service lists), deletion
 | Completeness | 5 | Both mechanisms covered; deletions reported by `/api/changes` and documented as absent from `changed_since` |
 | Testability | 5 | Every AC is a request/response assertion; REQ-006's is a single record observed two ways |
 | Clarity | 4 | Two mechanisms could read as redundant without the "fast path / always works" framing |
-| Feasibility | 4 | CDC is already in the SDK; the unknown is its lookback window, flagged as clarification 3 |
+| Feasibility | 4 | CDC is already in the SDK; the unknown is its lookback window, open clarification 1 |
 | **Overall** | **4.5** | **PASS** |
 
 ## Constitution compliance
 
 - **Article II** — REQ-001's AC-001-2 and REQ-004's AC-004-2 both exist to stop a filtered-looking result that is actually a full pull or an empty refusal. REQ-005 keeps `X-Total-Count` meaning the filtered set, so the header cannot overstate completeness.
 - **Article VI** — REQ-004 makes the filter uniform across every list endpoint, and AC-004-2 requires any exemption to refuse explicitly rather than ignore the parameter.
-- **Article VII** — clarification 3 records that CDC's limits are unmeasured rather than asserting them.
-
+- **Article VII** — open clarification 1 records that CDC's limits are unmeasured rather than asserting them.
 - **Article II (again)** — REQ-009 refuses a timestamp with no offset instead of letting QuickBooks pick a zone and shift the window silently.
 
 Recorded: **Constitution compliance: passed**.
