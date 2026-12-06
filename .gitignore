@@ -34,3 +34,6 @@ yir2025/venv/
 
 # Session scratch outputs (not tracked)
 docs/scratch/
+
+# Git worktrees live inside the project (claudecode convention, 2026-12-06).
+.worktrees/
