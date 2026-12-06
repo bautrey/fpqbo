@@ -6,7 +6,7 @@ prd_reference: docs/PRD/PRD-2026-7baa159c-incremental-sync.md
 **PRD Version:** 1.0.2 (Locked, Burke, 2026-12-05)
 **Source-Issue:** [fpqbo#33](https://github.com/bautrey/fpqbo/issues/33)
 **Kind:** trd
-**Version:** 1.0.2
+**Version:** 1.0.3
 **Status:** Draft
 **Date:** 2026-12-05
 **Design Readiness Score:** 4.25
@@ -90,7 +90,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
   - Validates PRD ACs: AC-009-1
   - Test AC:
     - [ ] Scenario: naive timestamp refused -- Given `changed_since=2026-09-18T14:32:07` with no offset, When the request is made, Then the response is 422 naming the missing offset and the fake QBO client records zero calls.
-- [ ] **TRD-002**: Add `timestamp_bound(field, operator, value)` and `all_of(*clauses)` to `app/utils/qbo_query.py`. `timestamp_bound` rebuilds the value from its integer fields plus `utcoffset()` (the `date_bound` subclass rule), renders `YYYY-MM-DDTHH:MM:SS±HH:MM`, and refuses a naive value or a non-`datetime`. `date_bound` is not edited. (2h) [satisfies REQ-007] [depends: TRD-001]
+- [ ] **TRD-002**: Add `timestamp_bound(field, operator, value)` and `all_of(*clauses)` to `app/utils/qbo_query.py`. `timestamp_bound` rebuilds the value from its integer fields plus `utcoffset()` (the `date_bound` subclass rule), renders `YYYY-MM-DDTHH:MM:SS±HH:MM`, and refuses a naive value or a non-`datetime`. `date_bound` is not edited. (2h) [satisfies REQ-007] [satisfies REQ-009] [depends: TRD-001]
   - Validates PRD ACs: AC-007-1, AC-007-3
   - Implementation AC:
     - [ ] Given an aware `datetime(2026,9,18,14,32,7, tzinfo=-05:00)`, when built, then the clause is `MetaData.LastUpdatedTime >= '2026-09-18T14:32:07-05:00'`.
@@ -101,12 +101,12 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
   - Test AC:
     - [ ] Scenario: time component reaches the query -- Given `changed_since=2026-09-18T14:32:07Z`, When the query is built, Then the emitted clause carries `14:32:07` and not only the date.
     - [ ] Scenario: existing date callers unchanged -- Given the `start_date` / `end_date` bounds used by the four TxnDate endpoints, When the clauses are built after this PR, Then they equal the strings recorded from main byte for byte.
-- [ ] **TRD-003**: Thread `changed_since` through the 30 paged list routes and their service methods. Each router declares `changed_since: str | None = Query(None, ...)`, parses it before the `try`, and passes the aware `datetime` down; each service method combines it with its existing clause via `all_of`. `start_date` / `end_date` keep filtering `TxnDate` untouched. (6h) [satisfies REQ-004] [depends: TRD-002]
+- [ ] **TRD-003**: Thread `changed_since` through the 30 paged list routes and their service methods. Each router declares `changed_since: str | None = Query(None, ...)`, parses it before the `try`, and passes the aware `datetime` down; each service method combines it with its existing clause via `all_of`. `start_date` / `end_date` keep filtering `TxnDate` untouched. (6h) [satisfies REQ-004] [satisfies REQ-005] [satisfies REQ-006] [satisfies REQ-007] [depends: TRD-002]
   - Validates PRD ACs: AC-004-1, AC-005-1, AC-006-1, AC-007-2
   - Implementation AC:
     - [ ] Given any of the 30 routes and `changed_since`, when called, then the WHERE clause the fake client receives contains the `LastUpdatedTime` bound and any pre-existing clause (Active, TxnDate, DocNumber) joined with AND.
     - [ ] Given `changed_since` with `offset=1000`, when called, then the COUNT and the page query carry the same clause.
-- [ ] **TRD-003-TEST**: Extend the parametrised lists in `tests/test_result_paging.py` (`LIST_METHODS`, `ENDPOINTS`) so every paged route is exercised with `changed_since`. Add an ablation: dropping the bound from one service method must turn that endpoint's case red. (4h) [verifies TRD-003] [satisfies REQ-004] [satisfies REQ-005] [satisfies REQ-006] [depends: TRD-003]
+- [ ] **TRD-003-TEST**: Extend the parametrised lists in `tests/test_result_paging.py` (`LIST_METHODS`, `ENDPOINTS`) so every paged route is exercised with `changed_since`. Add an ablation: dropping the bound from one service method must turn that endpoint's case red. (4h) [verifies TRD-003] [satisfies REQ-004] [satisfies REQ-005] [satisfies REQ-006] [satisfies REQ-007] [depends: TRD-003]
   - Validates PRD ACs: AC-004-1, AC-005-1, AC-006-1, AC-007-2
   - Test AC:
     - [ ] Scenario: only edited records return -- Given a fake company where one record's LastUpdatedTime is after T and others before, When a caller filters `changed_since=T` on any list endpoint, Then the clause sent selects on LastUpdatedTime and the edited record is the one returned.
@@ -148,7 +148,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
     - [ ] Scenario: window refusal is not "nothing changed" -- Given a `since` QuickBooks refuses, When the request is made, Then the response is QuickBooks' refusal as a 4xx, not an empty 200.
     - [ ] Scenario: deletion reported -- Given an invoice deleted at 14:20, When a caller requests `since=2026-09-18T14:00:00Z`, Then a row for that invoice carries `deleted: true`.
     - [ ] Scenario: default set has list endpoints -- Given no `entities`, When the request is made, Then every entity name in the CDC call has a list route under `/api/`.
-- [ ] **TRD-007**: `app/routers/changes.py`, mounted at `/api/changes` with `dependencies=[Depends(verify_api_key)]` (the `app/routers/bills.py:28` pattern), so a key reaches only its own company and a mismatched `company_id` is refused before any QuickBooks call. Records `request_start` first; `since` required via `parse_timestamp_param`; `entities` optional, each checked against the CDC-supported set (unknown names answer 422, never silently dropped); sets `X-Changes-Watermark` to `request_start - 120s` in UTC; returns the bare row array. Add `/api/changes` to the paging guard's `BOUNDED_ROUTES` with its argument (bounded by the window, and it raises at the cap rather than return a subset). Add it to `CHANGED_SINCE_REFUSED` too: it declares `changed_since` and answers 422 pointing the caller at `since`, so a caller who reaches for the list-endpoint name is told rather than ignored. (3h) [satisfies REQ-001] [satisfies REQ-002] [satisfies REQ-003] [depends: TRD-006]
+- [ ] **TRD-007**: `app/routers/changes.py`, mounted at `/api/changes` with `dependencies=[Depends(verify_api_key)]` (the `app/routers/bills.py:28` pattern), so a key reaches only its own company and a mismatched `company_id` is refused before any QuickBooks call. Records `request_start` first; `since` required via `parse_timestamp_param`; `entities` optional, each checked against the CDC-supported set (unknown names answer 422, never silently dropped); sets `X-Changes-Watermark` to `request_start - 120s` in UTC; returns the bare row array. Add `/api/changes` to the paging guard's `BOUNDED_ROUTES` with its argument (bounded by the window, and it raises at the cap rather than return a subset). Add it to `CHANGED_SINCE_REFUSED` too: it declares `changed_since` and answers 422 pointing the caller at `since`, so a caller who reaches for the list-endpoint name is told rather than ignored. (3h) [satisfies REQ-001] [satisfies REQ-002] [satisfies REQ-003] [satisfies REQ-009] [depends: TRD-006] [depends: TRD-004]
   - Validates PRD ACs: AC-002-1, AC-003-1, AC-003-2, AC-009-1
   - Implementation AC:
     - [ ] Given `entities=Invoice,Bill`, when called, then the CDC call names exactly those two.
@@ -169,7 +169,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
   - Validates PRD ACs: AC-002-2
   - Test AC:
     - [ ] Scenario: default set matches measurement -- Given the measured accepted list, When the suite runs, Then `CDC_DEFAULT_ENTITIES` equals it.
-- [ ] **TRD-009**: Documentation. Add `GET /api/changes` and the `changed_since` parameter to the `CLAUDE.md` endpoint table, and reissue the incremental-sync section of Will's API guide (`reports/2026-09-17-fpqbo-api-guide-will.html`, outside git) as a new dated report: `/api/changes` first, client-side filtering removed, and a line saying deletions appear only in `/api/changes`. (2h) [satisfies REQ-008] [depends: TRD-007]
+- [ ] **TRD-009**: Documentation. Add `GET /api/changes` and the `changed_since` parameter to the `CLAUDE.md` endpoint table, and reissue the incremental-sync section of Will's API guide (`reports/2026-09-17-fpqbo-api-guide-will.html`, outside git) as a new dated report: `/api/changes` first, client-side filtering removed, a line saying deletions appear only in `/api/changes`, and a line saying the watermark redelivers rows edited near it (AC-003-2), so a consumer must upsert by `entity` + `id` rather than append. An appending consumer double-counts dollar totals. (2h) [satisfies REQ-008] [depends: TRD-007]
   - Validates PRD ACs: AC-008-1, AC-008-2
   - Implementation AC:
     - [ ] Given the reissued guide, when searched for "client-side", then no instruction to filter client-side remains.
@@ -178,20 +178,23 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
   - Test AC:
     - [ ] Scenario: guide leads with the sync route -- Given the reissued guide, When a reader looks for how to sync incrementally, Then the answer names `/api/changes` first and does not instruct client-side filtering.
     - [ ] Scenario: deletions explained -- Given the reissued guide, When a reader looks up `changed_since`, Then it says deletions never appear there and points to `/api/changes`.
+    - [ ] Scenario: redelivery explained -- Given the reissued guide, When a reader looks up `X-Changes-Watermark`, Then it says rows near the watermark arrive again and must be upserted by entity and id.
 
 ## Sprint Planning
 
-Informational. PR 1 is 22h (critical path TRD-001 → 002 → 003 → 004, with 005 also off 003). PR 2 is 17h and depends only on TRD-002, so it can start once PR 1's builder lands. Total 39h.
+Informational. PR 1 is 22h (critical path TRD-001 → 002 → 003 → 004, with 005 also off 003). PR 2 is 17h. TRD-006 needs only TRD-002, so the service work can start once PR 1's builder lands, but TRD-007 also needs TRD-004's `CHANGED_SINCE_REFUSED` guard, so PR 2 merges after PR 1. Longest chain: TRD-001 → 002 → 003 → 004 → 007 → 008, six tasks. Total 39h.
 
 ## Open Clarifications
 
 None open. Settled 2026-12-06 by Burke: caller-input refusals answer **422**, matching every existing malformed date parameter (`parse_date_param` raises `RequestValidationError`, `app/utils/query_dates.py:55`), so one kind of mistake gets one status (Article VI). That covers a timestamp with no offset (TRD-001), an unknown `entities` name (TRD-007), and `changed_since` on the routes that cannot filter (TRD-004). **PRD AC-009-1's "400" is superseded by this decision.** Its substance stands: the refusal names the missing offset and no QuickBooks call is made.
 
+Also settled by the PRD itself: REQ-001 says changes come "grouped by entity type", while the PRD's non-goals keep every response body a bare JSON array. The TRD follows the non-goal and expresses the grouping as the `entity` field on each row, so a caller groups with one key and gbrain still gets an array.
+
 ## Acceptance Criteria Traceability
 
 | REQ-NNN | Description | Implementation Tasks | Test Tasks |
 |---|---|---|---|
-| REQ-001 | One call returns everything changed since T, deletions included | TRD-006, TRD-007, TRD-008 | TRD-006-TEST, TRD-008-TEST |
+| REQ-001 | One call returns everything changed since T, deletions included | TRD-006, TRD-007, TRD-008 | TRD-006-TEST |
 | REQ-002 | Caller chooses entity types; default is types listed here | TRD-006, TRD-007, TRD-008 | TRD-006-TEST, TRD-007-TEST, TRD-008-TEST |
 | REQ-003 | Response carries the next watermark | TRD-007 | TRD-007-TEST |
 | REQ-004 | Every list endpoint accepts `changed_since` or refuses it | TRD-003, TRD-004 | TRD-003-TEST, TRD-004-TEST |
@@ -199,14 +202,14 @@ None open. Settled 2026-12-06 by Burke: caller-input refusals answer **422**, ma
 | REQ-006 | `start_date` / `end_date` keep meaning TxnDate | TRD-003 | TRD-003-TEST |
 | REQ-007 | Timestamp precision, existing clauses byte-identical | TRD-002, TRD-003 | TRD-002-TEST, TRD-003-TEST |
 | REQ-008 | Both mechanisms documented against each other | TRD-009 | TRD-009-TEST |
-| REQ-009 | Timestamps carry an explicit offset | TRD-001, TRD-002, TRD-005 | TRD-001-TEST, TRD-005-TEST |
+| REQ-009 | Timestamps carry an explicit offset | TRD-001, TRD-002, TRD-005, TRD-007 | TRD-001-TEST, TRD-005-TEST |
 
 Traceability check: 9 requirements covered, 0 uncovered, 0 orphaned annotations.
 
 ## Quality Requirements
 
 - **Tests:** every PR proves itself by exit code, not by grepping output. Each ablation named in a `-TEST` task is run and its red result shown in the PR body (Article V).
-- **Production QuickBooks:** no task calls a production company to measure anything. TRD-005 and TRD-008 use sandbox company 5 only (Article I).
+- **Measurement:** TRD-005 and TRD-008 make read-only GETs, which Article I allows against production. They run against sandbox company 5 (key `fpqbo-api-key-sandbox`, listed in `CLAUDE.md`) so a probe's API quota and any surprise land on test books.
 - **Refusals:** QuickBooks' own fault text reaches the caller unedited (Article IV).
 - **Performance:** a `changed_since` query costs the same one or two QuickBooks round trips as today's page. `/api/changes` is one CDC call.
 - **Security:** no new auth surface. `since`, `changed_since` and `entities` reach QuickBooks only through validated builders (`timestamp_bound`, a fixed entity allow-list), never as caller text.
@@ -217,13 +220,13 @@ Traceability check: 9 requirements covered, 0 uncovered, 0 orphaned annotations.
 |---|---|---|
 | Architecture completeness | 4 | Every component has an interface; the watermark overlap and the cap are stated as believed, not measured |
 | Task coverage | 5 | All 9 REQs have implementation and test tasks; every PR ends in a user-visible state |
-| Dependency clarity | 4 | Longest chain is 4 tasks (TRD-001 → 002 → 003 → 004), acyclic |
+| Dependency clarity | 4 | Longest chain is 6 tasks (TRD-001 → 002 → 003 → 004 → 007 → 008), acyclic. Long because PR 2 stacks on PR 1, each link a real dependency |
 | Estimate confidence | 4 | TRD-003 touches 30 routes mechanically; 6h assumes the parametrised test lists absorb most of the new cases |
 | **Overall** | **4.25** | **PASS** |
 
 ## Constitution Compliance
 
-- **Article I:** live measurement happens against sandbox company 5 only.
+- **Article I:** no task writes to any company. The two measurements are read-only and run on sandbox company 5.
 - **Article II:** a refused filter answers 422 rather than a full pull, a capped CDC group answers 503 rather than a subset, and `X-Total-Count` counts the filtered set.
 - **Article IV:** QuickBooks' refusal text reaches the caller.
 - **Article V:** every new test carries a named ablation.
@@ -236,6 +239,8 @@ Articles III (writes) and VIII (tokens) are not touched: this TRD adds no write 
 Recorded: **Constitution compliance: passed**.
 
 ## Changelog
+
+**1.0.3 (2026-12-06), docs-review fixes (PR #95).** TRD-007 now also depends on TRD-004, so PR 2 merges after PR 1; the longest chain is six tasks, not four. `[satisfies]` annotations now match the traceability matrix (TRD-002 and TRD-007 claim REQ-009; TRD-003 claims REQ-005/006/007; TRD-003-TEST claims REQ-007; TRD-008-TEST dropped from REQ-001's row). The PRD's "grouped by entity type" is recorded as resolved by its own bare-array non-goal. The Article I cite now says what the article says. TRD-009's guide must tell consumers to upsert by entity and id, because the watermark redelivers.
 
 **1.0.2 (2026-12-06), refine-trd interview pass.** Burke chose 422 for caller-input refusals, matching the existing date parameters. TRD-001, TRD-004 and TRD-007 now say 422, and QuickBooks' own refusals stay whatever `qbo_refusal` returns. PRD AC-009-1's "400" is recorded as superseded, with its substance kept. Open clarifications: 0. Tasks 18, hours 39, readiness 4.25, all unchanged.
 
