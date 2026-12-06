@@ -235,7 +235,7 @@ def test_every_api_key_data_route_is_company_scoped(monkeypatch):
         if (getattr(r, "path", None) or "").startswith("/api/")
         and not r.path.startswith("/api/qbo/")
     ]
-    assert data_routes, "expected /api/* data routes"
+    assert len(data_routes) >= 30, f"only {len(data_routes)} /api/ data routes found — check the iteration"
 
     for r in data_routes:
         assert _uses_verify_api_key(getattr(r, "dependant", None)), (

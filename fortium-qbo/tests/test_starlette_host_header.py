@@ -6,8 +6,10 @@ Host of ``example.com/abc?bar=`` turned a request for ``/foo`` into a
 ``request.url.path`` of ``/abc`` while routing still ran ``/foo``. Any check
 keyed on ``request.url.path`` could be walked around.
 
-fpqbo pins Starlette exactly (requirements.in), so this pins the fix: moving the
-pin back to an affected release turns this red.
+fpqbo pins Starlette exactly (requirements.in). This guards CVE-2026-48710 only:
+moving the pin below 1.0.1 turns it red. The four later advisories the 1.10.0
+pin also clears (fixed by 1.3.1) have no test here, so the pin comment in
+requirements.in is what holds the floor at 1.3.1.
 """
 
 from starlette.requests import Request
