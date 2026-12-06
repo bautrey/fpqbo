@@ -6,7 +6,7 @@ prd_reference: docs/PRD/PRD-2026-7baa159c-incremental-sync.md
 **PRD Version:** 1.0.2 (Locked, Burke, 2026-12-05)
 **Source-Issue:** [fpqbo#33](https://github.com/bautrey/fpqbo/issues/33)
 **Kind:** trd
-**Version:** 1.0.1
+**Version:** 1.0.2
 **Status:** Draft
 **Date:** 2026-12-05
 **Design Readiness Score:** 4.25
@@ -21,7 +21,7 @@ Brownfield. The PRD fixes the shape (two mechanisms, bare-array bodies, explicit
 - **Timestamps get their own builder.** `date_bound` (`app/utils/qbo_query.py:149`) stays byte-for-byte as it is. A new `timestamp_bound(field, operator, value)` sits beside it and refuses a naive `datetime`. This settles PRD AC-007-3 by construction: the `start_date` / `end_date` path never touches new code, so its clauses cannot change. Extending `date_bound` with a precision switch was the alternative; it was rejected because every one of the four TxnDate callers would then route through a function whose behaviour now depends on a flag.
 - **The offset reaches QuickBooks without `qb_datetime_format`.** The SDK's `quickbooks.cdc.change_data_capture` runs a `datetime` through `qb_datetime_format`, which drops `tzinfo`, but a *string* passes through unchanged. The lower-level `QuickBooks.change_data_capture(entity_string, changed_since)` (`quickbooks/client.py:151`) takes the string straight into the `changedSince` query parameter. The service builds that string itself, from an aware `datetime`, and calls the client method directly. The raw call also keeps each object's `status` field, which is where QuickBooks marks a deletion and which the SDK's `from_json` wrapping is not relied on to keep.
 - **`/api/changes` returns a bare array.** One row per changed entity: `{"entity": "Invoice", "id": "142", "deleted": false, "record": {...}}`. The watermark travels in the `X-Changes-Watermark` header. Every consumer already reads a bare array (PRD "Who feels it"), and gbrain refuses anything else, so a grouped object body would have been the only non-array response under `/api/`.
-- **The five list routes that cannot filter refuse instead of ignoring.** FastAPI drops an undeclared query parameter without a word, which is exactly AC-004-2's failure. So those five routes declare `changed_since` and answer 400 naming why, and a registry guard (the same shape as the paging guard in `tests/test_result_paging.py:1187`) fails if any array route neither filters nor refuses.
+- **The five list routes that cannot filter refuse instead of ignoring.** FastAPI drops an undeclared query parameter without a word, which is exactly AC-004-2's failure. So those five routes declare `changed_since` and answer 422 naming why, and a registry guard (the same shape as the paging guard in `tests/test_result_paging.py:1187`) fails if any array route neither filters nor refuses.
 
 ## System Architecture
 
@@ -34,7 +34,7 @@ Brownfield. The PRD fixes the shape (two mechanisms, bare-array bodies, explicit
 | `all_of` | `app/utils/qbo_query.py` | new | Joins non-None clauses with ` AND `; returns None for none. Replaces nothing; `_txn_date_clause` keeps its own join |
 | list service methods (30) | `app/services/qbo_service.py` | changed | Each gains `changed_since: datetime \| None = None` and passes `all_of(existing_clause, timestamp_bound(...))` to `_fetch_page` |
 | list routers (30) | `app/routers/*.py` | changed | Each declares `changed_since`, parses it before the `try` (the pattern at `bills.py:62`), and passes it down |
-| refusing routes (5) | `recurring.py`, `reference.py`, `bill_payments.py`, `vendors.py`, `accounts.py` | changed | Declare `changed_since`; 400 when present |
+| refusing routes (5) | `recurring.py`, `reference.py`, `bill_payments.py`, `vendors.py`, `accounts.py` | changed | Declare `changed_since`; 422 when present |
 | `get_changes` | `app/services/qbo_service.py` | new | Raw CDC call, row flattening, deletion marking, cap detection |
 | `/api/changes` router | `app/routers/changes.py` | new | `since`, `entities`, watermark header, QuickBooks refusal passthrough |
 | `CDC_DEFAULT_ENTITIES` | `app/services/qbo_service.py` | new | The default `entities` set: CDC-supported types that also have a list endpoint here (PRD REQ-002) |
@@ -78,7 +78,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
 
 ### PR 1: Timestamps that say their zone, and `changed_since` on every list endpoint
 
-**Shippable State:** A caller can pass `changed_since=<ISO 8601 with offset>` to any of the 30 paged list endpoints and get only the records edited since then, paged and counted, while the five endpoints that cannot filter refuse the parameter with a 400 instead of ignoring it.
+**Shippable State:** A caller can pass `changed_since=<ISO 8601 with offset>` to any of the 30 paged list endpoints and get only the records edited since then, paged and counted, while the five endpoints that cannot filter refuse the parameter with a 422 instead of ignoring it.
 
 - [ ] **TRD-001**: Add `parse_timestamp_param(value, *, field)` to `app/utils/query_dates.py`. Accepts ISO 8601 with `Z` or `±HH:MM`; refuses a value with no offset and a date-only value, naming the missing offset, in the same error shape `parse_date_param` raises. (2h) [satisfies REQ-009]
   - Validates PRD ACs: AC-009-1
@@ -89,7 +89,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
 - [ ] **TRD-001-TEST**: Unit tests for `parse_timestamp_param`. (1h) [verifies TRD-001] [satisfies REQ-009] [depends: TRD-001]
   - Validates PRD ACs: AC-009-1
   - Test AC:
-    - [ ] Scenario: naive timestamp refused -- Given `changed_since=2026-09-18T14:32:07` with no offset, When the request is made, Then the response is a 4xx naming the missing offset and the fake QBO client records zero calls.
+    - [ ] Scenario: naive timestamp refused -- Given `changed_since=2026-09-18T14:32:07` with no offset, When the request is made, Then the response is 422 naming the missing offset and the fake QBO client records zero calls.
 - [ ] **TRD-002**: Add `timestamp_bound(field, operator, value)` and `all_of(*clauses)` to `app/utils/qbo_query.py`. `timestamp_bound` rebuilds the value from its integer fields plus `utcoffset()` (the `date_bound` subclass rule), renders `YYYY-MM-DDTHH:MM:SS±HH:MM`, and refuses a naive value or a non-`datetime`. `date_bound` is not edited. (2h) [satisfies REQ-007] [depends: TRD-001]
   - Validates PRD ACs: AC-007-1, AC-007-3
   - Implementation AC:
@@ -113,15 +113,15 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
     - [ ] Scenario: paging counts the filtered set -- Given 1,500 records changed since T and the default page size, When a caller pages with `changed_since=T`, Then `X-Total-Count` is 1,500 and `X-Has-More` walks only the changed rows.
     - [ ] Scenario: TxnDate and LastUpdatedTime stay separate -- Given an invoice dated 2014 and edited today, When the caller filters `start_date=today`, Then the TxnDate clause excludes it; When the caller filters `changed_since=today`, Then the LastUpdatedTime clause includes it.
     - [ ] Scenario: same-day earlier edit excluded -- Given a record edited at 09:00 and `changed_since` of 14:00 that day, When filtered, Then the clause compares at seconds precision and the record is not selected.
-- [ ] **TRD-004**: The five non-filtering array routes declare `changed_since` and answer 400 when it is present: `/api/recurring-transactions/` and `/api/reference/exchange-rates` (QuickBooks offers no queryable `Id` path for them, #42, and their service methods take no clause), and the three bounded routes (bounded by a bill or by one name, so "changed since" has no meaning there). Add a registry guard: every array GET under `/api/` either filters on `changed_since` or is in `CHANGED_SINCE_REFUSED` with its argument written beside it. (2h) [satisfies REQ-004] [depends: TRD-003]
+- [ ] **TRD-004**: The five non-filtering array routes declare `changed_since` and answer 422 when it is present: `/api/recurring-transactions/` and `/api/reference/exchange-rates` (QuickBooks offers no queryable `Id` path for them, #42, and their service methods take no clause), and the three bounded routes (bounded by a bill or by one name, so "changed since" has no meaning there). Add a registry guard: every array GET under `/api/` either filters on `changed_since` or is in `CHANGED_SINCE_REFUSED` with its argument written beside it. (2h) [satisfies REQ-004] [depends: TRD-003]
   - Validates PRD ACs: AC-004-2
   - Implementation AC:
-    - [ ] Given `/api/reference/exchange-rates?changed_since=...`, when called, then the response is 400 naming the parameter, and no QBO call is made.
+    - [ ] Given `/api/reference/exchange-rates?changed_since=...`, when called, then the response is 422 naming the parameter, and no QBO call is made.
     - [ ] Given a new array route added without `changed_since`, when the suite runs, then the guard fails naming the route.
 - [ ] **TRD-004-TEST**: Guard test plus one refusal test per refusing route. Ablate the guard: removing one route's declaration must fail it. (1.5h) [verifies TRD-004] [satisfies REQ-004] [depends: TRD-004]
   - Validates PRD ACs: AC-004-2
   - Test AC:
-    - [ ] Scenario: unsupported filter refused, never ignored -- Given an endpoint that cannot support the filter, When a caller supplies `changed_since`, Then the response is 400 and the body is not a full pull.
+    - [ ] Scenario: unsupported filter refused, never ignored -- Given an endpoint that cannot support the filter, When a caller supplies `changed_since`, Then the response is 422 and the body is not a full pull.
 - [ ] **TRD-005**: Post-deploy measurement on sandbox company 5 (read-only GETs with the `fpqbo-api-key-sandbox` key, read inside a script and never printed): call `/api/vendors/` with the same instant written as `Z`, `-08:00` and `+05:00`, and record that the three answers are identical. If they differ, QuickBooks is not comparing as instants, and the PR's fix is to normalise to UTC in `timestamp_bound` before merge. Record the result in the PR body. (1h) [satisfies REQ-009] [depends: TRD-003]
   - Validates PRD ACs: AC-009-2
   - Implementation AC:
@@ -140,15 +140,15 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
   - Implementation AC:
     - [ ] Given a fake CDC response with one Invoice and one deleted Bill, when flattened, then two rows come back and only the Bill has `deleted: true`.
     - [ ] Given a group of exactly `CDC_ENTITY_CAP` objects, when flattened, then the service raises and returns no rows.
-    - [ ] Given a QuickBooks fault for a `since` outside the window, when called, then a 400 carries QuickBooks' message text.
+    - [ ] Given a QuickBooks fault for a `since` outside the window, when called, then the 4xx `qbo_refusal` returns carries QuickBooks' message text.
 - [ ] **TRD-006-TEST**: Service tests with a fake client that records the `changedSince` string it received. Ablations: drop the cap check, drop the `deleted` mapping, route the timestamp through `qb_datetime_format`; each must turn its test red. (3h) [verifies TRD-006] [satisfies REQ-001] [satisfies REQ-002] [depends: TRD-006]
   - Validates PRD ACs: AC-001-1, AC-001-2, AC-001-3, AC-002-2
   - Test AC:
     - [ ] Scenario: one edited invoice returned -- Given a company with an invoice edited at 14:20 and nothing else touched, When a caller requests `since=2026-09-18T14:00:00Z`, Then the response holds that invoice and no other rows.
-    - [ ] Scenario: window refusal is not "nothing changed" -- Given a `since` QuickBooks refuses, When the request is made, Then the response is QuickBooks' refusal as a 400, not an empty 200.
+    - [ ] Scenario: window refusal is not "nothing changed" -- Given a `since` QuickBooks refuses, When the request is made, Then the response is QuickBooks' refusal as a 4xx, not an empty 200.
     - [ ] Scenario: deletion reported -- Given an invoice deleted at 14:20, When a caller requests `since=2026-09-18T14:00:00Z`, Then a row for that invoice carries `deleted: true`.
     - [ ] Scenario: default set has list endpoints -- Given no `entities`, When the request is made, Then every entity name in the CDC call has a list route under `/api/`.
-- [ ] **TRD-007**: `app/routers/changes.py`, mounted at `/api/changes` with `dependencies=[Depends(verify_api_key)]` (the `app/routers/bills.py:28` pattern), so a key reaches only its own company and a mismatched `company_id` is refused before any QuickBooks call. Records `request_start` first; `since` required via `parse_timestamp_param`; `entities` optional, each checked against the CDC-supported set (unknown names answer 400, never silently dropped); sets `X-Changes-Watermark` to `request_start - 120s` in UTC; returns the bare row array. Add `/api/changes` to the paging guard's `BOUNDED_ROUTES` with its argument (bounded by the window, and it raises at the cap rather than return a subset). Add it to `CHANGED_SINCE_REFUSED` too: it declares `changed_since` and answers 400 pointing the caller at `since`, so a caller who reaches for the list-endpoint name is told rather than ignored. (3h) [satisfies REQ-001] [satisfies REQ-002] [satisfies REQ-003] [depends: TRD-006]
+- [ ] **TRD-007**: `app/routers/changes.py`, mounted at `/api/changes` with `dependencies=[Depends(verify_api_key)]` (the `app/routers/bills.py:28` pattern), so a key reaches only its own company and a mismatched `company_id` is refused before any QuickBooks call. Records `request_start` first; `since` required via `parse_timestamp_param`; `entities` optional, each checked against the CDC-supported set (unknown names answer 422, never silently dropped); sets `X-Changes-Watermark` to `request_start - 120s` in UTC; returns the bare row array. Add `/api/changes` to the paging guard's `BOUNDED_ROUTES` with its argument (bounded by the window, and it raises at the cap rather than return a subset). Add it to `CHANGED_SINCE_REFUSED` too: it declares `changed_since` and answers 422 pointing the caller at `since`, so a caller who reaches for the list-endpoint name is told rather than ignored. (3h) [satisfies REQ-001] [satisfies REQ-002] [satisfies REQ-003] [depends: TRD-006]
   - Validates PRD ACs: AC-002-1, AC-003-1, AC-003-2, AC-009-1
   - Implementation AC:
     - [ ] Given `entities=Invoice,Bill`, when called, then the CDC call names exactly those two.
@@ -185,7 +185,7 @@ Informational. PR 1 is 22h (critical path TRD-001 → 002 → 003 → 004, with 
 
 ## Open Clarifications
 
-1. [NEEDS CLARIFICATION: PRD AC-009-1 says a timestamp with no offset gets **400**. Every existing malformed date parameter in this service answers **422**, because `parse_date_param` raises FastAPI's `RequestValidationError` (`app/utils/query_dates.py:55`). Match the PRD (400, a second error shape for one kind of mistake) or match the service (422, and amend AC-009-1's number)? TRD-001 is written so either is a one-line change. The same answer sets the status for the other caller-input refusals this TRD adds: an unknown `entities` name (TRD-007) and `changed_since` on the five routes that cannot filter (TRD-004).]
+None open. Settled 2026-12-06 by Burke: caller-input refusals answer **422**, matching every existing malformed date parameter (`parse_date_param` raises `RequestValidationError`, `app/utils/query_dates.py:55`), so one kind of mistake gets one status (Article VI). That covers a timestamp with no offset (TRD-001), an unknown `entities` name (TRD-007), and `changed_since` on the routes that cannot filter (TRD-004). **PRD AC-009-1's "400" is superseded by this decision.** Its substance stands: the refusal names the missing offset and no QuickBooks call is made.
 
 ## Acceptance Criteria Traceability
 
@@ -224,7 +224,7 @@ Traceability check: 9 requirements covered, 0 uncovered, 0 orphaned annotations.
 ## Constitution Compliance
 
 - **Article I:** live measurement happens against sandbox company 5 only.
-- **Article II:** a refused filter answers 400 rather than a full pull, a capped CDC group answers 503 rather than a subset, and `X-Total-Count` counts the filtered set.
+- **Article II:** a refused filter answers 422 rather than a full pull, a capped CDC group answers 503 rather than a subset, and `X-Total-Count` counts the filtered set.
 - **Article IV:** QuickBooks' refusal text reaches the caller.
 - **Article V:** every new test carries a named ablation.
 - **Article VI:** one contract across all 35 array routes, guarded mechanically, with each exception argued in writing.
@@ -236,6 +236,8 @@ Articles III (writes) and VIII (tokens) are not touched: this TRD adds no write 
 Recorded: **Constitution compliance: passed**.
 
 ## Changelog
+
+**1.0.2 (2026-12-06), refine-trd interview pass.** Burke chose 422 for caller-input refusals, matching the existing date parameters. TRD-001, TRD-004 and TRD-007 now say 422, and QuickBooks' own refusals stay whatever `qbo_refusal` returns. PRD AC-009-1's "400" is recorded as superseded, with its substance kept. Open clarifications: 0. Tasks 18, hours 39, readiness 4.25, all unchanged.
 
 **1.0.1 (2026-12-05), refine-trd foreman pass.** Citations re-checked against main at 2031a3c: `date_bound` at `qbo_query.py:149`, the `RequestValidationError` raise at `query_dates.py:55`, the parse-before-try comment at `bills.py:62`, the paging guard at `test_result_paging.py:1187`, `LIST_METHODS` and `ENDPOINTS` present, `QboUnavailable` in `app/exceptions.py`. Changes:
 - TRD-006 and the data flow reuse `qbo_refusal` (`qbo_service.py:179`) instead of restating the code range.
