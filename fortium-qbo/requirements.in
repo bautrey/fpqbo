@@ -11,8 +11,11 @@
 # pull a newer Starlette whose changed TemplateResponse signature 500'd the
 # admin UI (June 2026). Pin fastapi + its starlette dep + uvicorn so redeploys
 # are reproducible. Bump deliberately, not by surprise-on-rebuild.
-fastapi==0.135.1
-starlette==0.52.1
+# 2026-12-06: 0.52.1 -> 1.10.0 for CVE-2026-48710 (CISA KEV, Host header
+# rewrites request.url.path) and four later Starlette advisories, fixed by 1.3.1.
+# tests/test_starlette_host_header.py goes red on an affected release.
+fastapi==0.165.2
+starlette==1.10.0
 uvicorn[standard]==0.41.0
 
 # Database
