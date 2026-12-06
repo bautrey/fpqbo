@@ -1170,13 +1170,17 @@ def _api_list_routes():
     """Every GET under /api/ whose response body is a JSON array."""
     import typing
 
+    from fastapi.routing import iter_route_contexts
+
     from app.main import app
 
     routes = []
-    for route in app.routes:
-        if not hasattr(route, "methods") or "GET" not in route.methods:
+    # FastAPI 0.165 keeps an included router as one lazy entry in app.routes;
+    # iter_route_contexts flattens it to the routes a request can reach.
+    for route in iter_route_contexts(app.routes):
+        if "GET" not in (getattr(route, "methods", None) or ()):
             continue
-        if not route.path.startswith("/api/"):
+        if not (route.path or "").startswith("/api/"):
             continue
         if typing.get_origin(getattr(route, "response_model", None)) is not list:
             continue

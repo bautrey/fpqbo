@@ -213,11 +213,13 @@ def test_lookup_route_is_not_swallowed_by_the_id_route():
 
 
 def test_lookup_is_declared_before_the_id_route():
+    from fastapi.routing import iter_route_contexts
+
     from app.main import app
 
     def _index(path):
         return next(
-            i for i, r in enumerate(app.routes)
+            i for i, r in enumerate(iter_route_contexts(app.routes))
             if getattr(r, "path", None) == path and "GET" in getattr(r, "methods", ())
         )
 

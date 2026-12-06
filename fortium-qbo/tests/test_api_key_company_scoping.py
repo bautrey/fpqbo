@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 
 from app.database import get_db
@@ -230,11 +231,11 @@ def test_every_api_key_data_route_is_company_scoped(monkeypatch):
 
     data_routes = [
         r
-        for r in app.routes
-        if getattr(r, "path", "").startswith("/api/")
+        for r in iter_route_contexts(app.routes)
+        if (getattr(r, "path", None) or "").startswith("/api/")
         and not r.path.startswith("/api/qbo/")
     ]
-    assert data_routes, "expected /api/* data routes"
+    assert len(data_routes) >= 30, f"only {len(data_routes)} /api/ data routes found — check the iteration"
 
     for r in data_routes:
         assert _uses_verify_api_key(getattr(r, "dependant", None)), (
@@ -252,11 +253,13 @@ def test_no_api_key_route_selects_company_outside_query(monkeypatch):
     """
     app = _load_app(monkeypatch)
 
-    for r in app.routes:
-        if not getattr(r, "path", "").startswith("/api/"):
+    checked = 0
+    for r in iter_route_contexts(app.routes):
+        if not (getattr(r, "path", None) or "").startswith("/api/"):
             continue
         if not _uses_verify_api_key(getattr(r, "dependant", None)):
             continue
+        checked += 1
         path_param_names = {p.name for p in r.dependant.path_params}
         body_param_names = {p.name for p in r.dependant.body_params}
         assert "company_id" not in path_param_names, (
@@ -267,3 +270,7 @@ def test_no_api_key_route_selects_company_outside_query(monkeypatch):
             f"{sorted(r.methods)} {r.path} takes company_id as a BODY param; the "
             f"scoping check reads it from the query, so this would bypass it."
         )
+    # FastAPI 0.165 stopped copying included routes into app.routes, and this
+    # loop then checked nothing while passing. The floor keeps it from going
+    # vacuous again.
+    assert checked >= 30, f"only {checked} scoped /api/ routes found — check the iteration"
