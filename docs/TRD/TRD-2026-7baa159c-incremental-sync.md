@@ -34,7 +34,7 @@ Brownfield. The PRD fixes the shape (two mechanisms, bare-array bodies, explicit
 | `all_of` | `app/utils/qbo_query.py` | new | Joins non-None clauses with ` AND `; returns None for none. Replaces nothing; `_txn_date_clause` keeps its own join |
 | list service methods (30) | `app/services/qbo_service.py` | changed | Each gains `changed_since: datetime \| None = None` and passes `all_of(existing_clause, timestamp_bound(...))` to `_fetch_page` |
 | list routers (30) | `app/routers/*.py` | changed | Each declares `changed_since`, parses it before the `try` (the pattern at `bills.py:62`), and passes it down |
-| refusing routes (5) | `recurring.py`, `reference.py`, `bill_payments.py`, `vendors.py`, `accounts.py` | changed | Declare `changed_since`; 422 when present |
+| refusing routes (5 in PR 1, 6 with `/api/changes` in PR 2) | `recurring.py`, `reference.py`, `bill_payments.py`, `vendors.py`, `accounts.py`; `changes.py` (TRD-007) | changed | Declare `changed_since`; 422 when present |
 | `get_changes` | `app/services/qbo_service.py` | new | Raw CDC call, row flattening, deletion marking, cap detection |
 | `/api/changes` router | `app/routers/changes.py` | new | `since`, `entities`, watermark header, QuickBooks refusal passthrough |
 | `CDC_DEFAULT_ENTITIES` | `app/services/qbo_service.py` | new | The default `entities` set: CDC-supported types that also have a list endpoint here (PRD REQ-002) |
@@ -53,7 +53,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
 2. Service calls `client.change_data_capture(",".join(entities), since_text)` through `_to_thread_with_retry` (a read; a retry cannot change anything). `since_text` is the aware `datetime` rendered with its offset.
 3. Each object in `CDCResponse[0].QueryResponse[*].<Entity>` becomes one row. `deleted` is true when the object's `status` is `"Deleted"`, and the row keeps whatever QuickBooks sent in `record` (Article IV).
 4. **Cap detection.** QuickBooks documents a per-entity cap on one CDC response (1,000 objects, stated by Intuit's documentation, not measured here). If any entity's group reaches the cap, the service raises and the router answers 503 telling the caller to narrow the window or use `changed_since` on that entity's list endpoint. A capped group is never returned as if it were whole (Article II).
-5. **QuickBooks refusals pass through.** A `since` beyond the lookback window comes back as QuickBooks' own fault. The service hands the `QuickbooksException` to the existing `qbo_refusal` (`app/services/qbo_service.py:179`), the same mapping `run_qbo_write` uses, so a refusal answers 4xx with QuickBooks' text and AC-001-2's "refusal, not an empty result" holds whatever the window turns out to be.
+5. **QuickBooks refusals pass through.** A `since` beyond the lookback window comes back as QuickBooks' own fault. The service hands the `QuickbooksException` to the existing `qbo_refusal` (`app/services/qbo_service.py:179`), the same mapping `run_qbo_write` uses: 400 or 409 with QuickBooks' text, or 503 for a throttle (code 3001). `qbo_refusal` matches exact types only and returns None for any SDK subclass, so the service then re-raises the original exception and the route answers 500. Either way AC-001-2's "refusal, not an empty result" holds whatever the window turns out to be. TRD-008 records which exception class an out-of-window `since` actually raises.
 6. **Watermark.** `X-Changes-Watermark` is `request_start - 120 seconds`, ISO 8601 in UTC with an explicit `Z`. It is taken before the call, so an edit landing during the call is redelivered on the next run rather than skipped (AC-003-2). The 120-second overlap covers clock skew between Render and Intuit, which nothing here measures. Redelivery is the documented contract.
 
 ### Integration points
@@ -135,12 +135,13 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
 
 **Shippable State:** A caller can ask `GET /api/changes?company_id=N&since=T` for everything QuickBooks recorded as changed or deleted since T, across the default entity set or the types it names, and gets back the watermark to pass next time; the API guide tells it when to use this and when to use `changed_since`.
 
-- [ ] **TRD-006**: `QBOService.get_changes(company_id, since, entities)`: raw `client.change_data_capture` through `_to_thread_with_retry`; flatten to `{entity, id, deleted, record}` rows; `deleted` from `status == "Deleted"`; raise `QboUnavailable`-class 503 when any group reaches `CDC_ENTITY_CAP` (1,000); pass a `QuickbooksException` to `qbo_refusal` (`app/services/qbo_service.py:179`) and raise what it returns, so a refusal answers 4xx carrying QuickBooks' text with no second copy of the code-range rule. Define `CDC_DEFAULT_ENTITIES` as the CDC-supported types with a list endpoint here. (4h) [satisfies REQ-001] [satisfies REQ-002] [depends: TRD-002]
+- [ ] **TRD-006**: `QBOService.get_changes(company_id, since, entities)`: raw `client.change_data_capture` through `_to_thread_with_retry`; flatten to `{entity, id, deleted, record}` rows; `deleted` from `status == "Deleted"`; raise `QboUnavailable`-class 503 when any group reaches `CDC_ENTITY_CAP` (1,000); pass a `QuickbooksException` to `qbo_refusal` (`app/services/qbo_service.py:179`) and raise what it returns, or re-raise the original when it returns None (an exception subclass `qbo_refusal` does not map), so a refusal is never an empty 200 and there is no second copy of the code-range rule. Define `CDC_DEFAULT_ENTITIES` as the CDC-supported types with a list endpoint here. (4h) [satisfies REQ-001] [satisfies REQ-002] [depends: TRD-002]
   - Validates PRD ACs: AC-001-1, AC-001-2, AC-001-3, AC-002-2
   - Implementation AC:
     - [ ] Given a fake CDC response with one Invoice and one deleted Bill, when flattened, then two rows come back and only the Bill has `deleted: true`.
     - [ ] Given a group of exactly `CDC_ENTITY_CAP` objects, when flattened, then the service raises and returns no rows.
-    - [ ] Given a QuickBooks fault for a `since` outside the window, when called, then the 4xx `qbo_refusal` returns carries QuickBooks' message text.
+    - [ ] Given a QuickBooks fault for a `since` outside the window, when called, then the error `qbo_refusal` returns carries QuickBooks' message text.
+    - [ ] Given an SDK exception subclass `qbo_refusal` does not map, when called, then the original exception propagates and no rows are returned.
 - [ ] **TRD-006-TEST**: Service tests with a fake client that records the `changedSince` string it received. Ablations: drop the cap check, drop the `deleted` mapping, route the timestamp through `qb_datetime_format`; each must turn its test red. (3h) [verifies TRD-006] [satisfies REQ-001] [satisfies REQ-002] [depends: TRD-006]
   - Validates PRD ACs: AC-001-1, AC-001-2, AC-001-3, AC-002-2
   - Test AC:
@@ -182,7 +183,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
 
 ## Sprint Planning
 
-Informational. PR 1 is 22h (critical path TRD-001 → 002 → 003 → 004, with 005 also off 003). PR 2 is 17h. TRD-006 needs only TRD-002, so the service work can start once PR 1's builder lands, but TRD-007 also needs TRD-004's `CHANGED_SINCE_REFUSED` guard, so PR 2 merges after PR 1. Longest chain: TRD-001 → 002 → 003 → 004 → 007 → 008, six tasks. Total 39h.
+Informational. PR 1 is 22h (critical path TRD-001 → 002 → 003 → 004, with 005 also off 003). PR 2 is 17h. TRD-006 needs only TRD-002, so the service work can start once PR 1's builder lands, but TRD-007 also needs TRD-004's `CHANGED_SINCE_REFUSED` guard, so PR 2 merges after PR 1. Longest chain: TRD-001 → 002 → 003 → 004 → 007 → 008, six implementation tasks, seven with TRD-008-TEST. Total 39h.
 
 ## Open Clarifications
 
@@ -230,7 +231,7 @@ Traceability check: 9 requirements covered, 0 uncovered, 0 orphaned annotations.
 - **Article II:** a refused filter answers 422 rather than a full pull, a capped CDC group answers 503 rather than a subset, and `X-Total-Count` counts the filtered set.
 - **Article IV:** QuickBooks' refusal text reaches the caller.
 - **Article V:** every new test carries a named ablation.
-- **Article VI:** one contract across all 35 array routes, guarded mechanically, with each exception argued in writing.
+- **Article VI:** one contract across every array route (35 today, 36 once TRD-007 adds `/api/changes`), guarded mechanically, with each exception argued in writing.
 - **Article VII:** the "measured and believed" table names what is not yet measured and which task measures it.
 - **Article IX:** each PR stops at Burke's merge approval.
 
@@ -240,7 +241,7 @@ Recorded: **Constitution compliance: passed**.
 
 ## Changelog
 
-**1.0.3 (2026-12-06), docs-review fixes (PR #95).** TRD-007 now also depends on TRD-004, so PR 2 merges after PR 1; the longest chain is six tasks, not four. `[satisfies]` annotations now match the traceability matrix (TRD-002 and TRD-007 claim REQ-009; TRD-003 claims REQ-005/006/007; TRD-003-TEST claims REQ-007; TRD-008-TEST dropped from REQ-001's row). The PRD's "grouped by entity type" is recorded as resolved by its own bare-array non-goal. The Article I cite now says what the article says. TRD-009's guide must tell consumers to upsert by entity and id, because the watermark redelivers.
+**1.0.3 (2026-12-06), docs-review fixes (PR #95).** TRD-007 now also depends on TRD-004, so PR 2 merges after PR 1; the longest chain is six tasks, not four. `[satisfies]` annotations now match the traceability matrix (TRD-002 and TRD-007 claim REQ-009; TRD-003 claims REQ-005/006/007; TRD-003-TEST claims REQ-007; TRD-008-TEST dropped from REQ-001's row). The PRD's "grouped by entity type" is recorded as resolved by its own bare-array non-goal. The Article I cite now says what the article says. TRD-009's guide must tell consumers to upsert by entity and id, because the watermark redelivers. Second review: TRD-006 re-raises when `qbo_refusal` returns None (it maps exact types only), and refusal status is stated as 400/409/503 rather than "4xx"; the chain is six implementation tasks, seven with its test; route counts say 35 today and 36 after PR 2, and five refusing routes plus `/api/changes`. The locked PRD's AC-009-1 still reads 400; Burke's 422 decision above supersedes it, and the PRD is left locked as written. Constitution Article I's stale sandbox-key sentence is #96.
 
 **1.0.2 (2026-12-06), refine-trd interview pass.** Burke chose 422 for caller-input refusals, matching the existing date parameters. TRD-001, TRD-004 and TRD-007 now say 422, and QuickBooks' own refusals stay whatever `qbo_refusal` returns. PRD AC-009-1's "400" is recorded as superseded, with its substance kept. Open clarifications: 0. Tasks 18, hours 39, readiness 4.25, all unchanged.
 
