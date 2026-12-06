@@ -113,7 +113,7 @@ The 30 filtering routes are every GET under `/api/` returning an array that take
     - [ ] Scenario: paging counts the filtered set -- Given 1,500 records changed since T and the default page size, When a caller pages with `changed_since=T`, Then `X-Total-Count` is 1,500 and `X-Has-More` walks only the changed rows.
     - [ ] Scenario: TxnDate and LastUpdatedTime stay separate -- Given an invoice dated 2014 and edited today, When the caller filters `start_date=today`, Then the TxnDate clause excludes it; When the caller filters `changed_since=today`, Then the LastUpdatedTime clause includes it.
     - [ ] Scenario: same-day earlier edit excluded -- Given a record edited at 09:00 and `changed_since` of 14:00 that day, When filtered, Then the clause compares at seconds precision and the record is not selected.
-- [ ] **TRD-004**: The five non-filtering array routes declare `changed_since` and answer 422 when it is present: `/api/recurring-transactions/` and `/api/reference/exchange-rates` (QuickBooks offers no queryable `Id` path for them, #42, and their service methods take no clause), and the three bounded routes (bounded by a bill or by one name, so "changed since" has no meaning there). Add a registry guard: every array GET under `/api/` either filters on `changed_since` or is in `CHANGED_SINCE_REFUSED` with its argument written beside it. (2h) [satisfies REQ-004] [depends: TRD-003]
+- [ ] **TRD-004**: The five non-filtering array routes declare `changed_since` and answer 422 when it is present: `/api/recurring-transactions/` and `/api/reference/exchange-rates` (their rows carry no top-level `Id` to order by, #42, and their service methods take no clause), and the three bounded routes (bounded by a bill or by one name, so "changed since" has no meaning there). Add a registry guard: every array GET under `/api/` either filters on `changed_since` or is in `CHANGED_SINCE_REFUSED` with its argument written beside it. (2h) [satisfies REQ-004] [depends: TRD-003]
   - Validates PRD ACs: AC-004-2
   - Implementation AC:
     - [ ] Given `/api/reference/exchange-rates?changed_since=...`, when called, then the response is 422 naming the parameter, and no QBO call is made.
@@ -211,7 +211,7 @@ Traceability check: 9 requirements covered, 0 uncovered, 0 orphaned annotations.
 
 - **Tests:** every PR proves itself by exit code, not by grepping output. Each ablation named in a `-TEST` task is run and its red result shown in the PR body (Article V).
 - **Measurement:** TRD-005 and TRD-008 make read-only GETs, which Article I allows against production. They run against sandbox company 5 (key `fpqbo-api-key-sandbox`, listed in `CLAUDE.md`) so a probe's API quota and any surprise land on test books.
-- **Refusals:** QuickBooks' own fault text reaches the caller unedited (Article IV).
+- **Refusals:** for the exception types `qbo_refusal` maps, QuickBooks' fault text reaches the caller after a `QBO refused: ` prefix; an unmapped subclass surfaces as a 500 (Article IV).
 - **Performance:** a `changed_since` query costs the same one or two QuickBooks round trips as today's page. `/api/changes` is one CDC call.
 - **Security:** no new auth surface. `since`, `changed_since` and `entities` reach QuickBooks only through validated builders (`timestamp_bound`, a fixed entity allow-list), never as caller text.
 
