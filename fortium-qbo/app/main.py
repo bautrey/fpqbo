@@ -9,7 +9,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import settings
 from app.routers import (
-    accounts, api_keys, attachments, auth, bill_payments, bills, companies,
+    accounts, api_keys, attachments, auth, bill_payments, bills, changes, companies,
     company_info, credit_memos, customers, departments, deposits, employees,
     estimates, invoices, items, journal_entries, pages, payments, purchase_orders,
     purchases, qbo_oauth, recurring, reference, refund_receipts, reports,
@@ -144,6 +144,7 @@ app.include_router(tax.router, prefix="/api")
 app.include_router(reference.router, prefix="/api")
 app.include_router(attachments.router, prefix="/api")
 app.include_router(recurring.router, prefix="/api")
+app.include_router(changes.router, prefix="/api")
 
 # Register QBO OAuth router (no prefix - router has /api/qbo prefix)
 app.include_router(qbo_oauth.router)

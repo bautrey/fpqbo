@@ -1156,10 +1156,15 @@ SIGNAL_ONLY_ROUTES = {
 # The two lookups are bounded the same way: each returns the exact matches for
 # one name (or one name and email), walked to the end, and answers 503 when the
 # walk is truncated rather than return a prefix. No cursor to give.
+#
+# /api/changes is bounded by its `since` window, and QuickBooks' CDC answer has
+# no cursor: an entity that reaches the 1,000-row cap answers 503 rather than
+# return a subset (#33).
 BOUNDED_ROUTES = {
     "/api/bill-payments/by-bill/{bill_id}",
     "/api/vendors/lookup",
     "/api/accounts/lookup",
+    "/api/changes",
 }
 
 # A new entry in either set needs an argument, not a line.
