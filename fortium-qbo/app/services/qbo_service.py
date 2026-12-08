@@ -217,16 +217,27 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
         )
     rows: list[dict[str, Any]] = []
     for response in result["CDCResponse"]:
-        for group in response.get("QueryResponse") or []:
+        # An element holding a Fault, or nothing, describes no changes; an
+        # empty list from it would be read as "nothing changed".
+        if "QueryResponse" not in response:
+            raise QboUnavailable(
+                "QuickBooks answered part of the change query without results "
+                f"({', '.join(response) or 'empty'}), so what changed is "
+                "unknown; retry."
+            )
+        for group in response["QueryResponse"]:
             for entity, objects in group.items():
                 if not isinstance(objects, list):
                     continue
                 if len(objects) >= CDC_ENTITY_CAP:
                     raise QboUnavailable(
                         f"QuickBooks returned {len(objects)} changed {entity} "
-                        f"records, its per-entity limit, so the list may be "
-                        f"cut short. Use a later `since`, or page "
-                        f"`changed_since` on the {entity} list endpoint."
+                        f"records, its per-entity limit, so that list may be "
+                        f"cut short and nothing was returned. Ask again with "
+                        f"`entities` naming the other types without {entity}. "
+                        f"For {entity}, page `changed_since` on its list "
+                        f"endpoint where one exists; deletions do not appear "
+                        f"there."
                     )
                 rows.extend(
                     {

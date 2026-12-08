@@ -122,6 +122,37 @@ def test_a_group_at_the_cap_is_refused_not_returned(monkeypatch):
     assert "Bill" in info.value.detail
 
 
+def test_the_cap_refusal_never_advises_moving_since_forward(monkeypatch):
+    """A later `since` skips the changes in between, so the advice must be to
+    split `entities`, and it must say a list endpoint shows no deletions."""
+    full = [{"Id": str(i)} for i in range(CDC_ENTITY_CAP)]
+    client = _FakeClient(_cdc(Bill=full))
+
+    with pytest.raises(QboUnavailable) as info:
+        asyncio.run(_svc(monkeypatch, client).get_changes(1, T))
+    detail = info.value.detail
+    assert "later" not in detail
+    assert "entities" in detail
+    assert "deletions" in detail
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"CDCResponse": [{"Fault": {"Error": [{"code": "10000"}]}}]},
+        {"CDCResponse": [{}]},
+    ],
+    ids=["fault-in-element", "no-queryresponse"],
+)
+def test_an_element_without_a_queryresponse_is_unavailable_not_empty(
+    monkeypatch, answer
+):
+    client = _FakeClient(answer=answer)
+
+    with pytest.raises(QboUnavailable):
+        asyncio.run(_svc(monkeypatch, client).get_changes(1, T))
+
+
 def test_a_group_under_the_cap_is_returned(monkeypatch):
     under = [{"Id": str(i)} for i in range(CDC_ENTITY_CAP - 1)]
     client = _FakeClient(_cdc(Bill=under))
