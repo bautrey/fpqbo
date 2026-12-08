@@ -35,17 +35,19 @@ escaped first, so it cannot consume the escape that follows it.
 """
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 __all__ = [
     "DATE_OPERATORS",
     "QboQueryError",
+    "all_of",
     "boolean_equals",
     "date_bound",
     "escape_string_literal",
     "id_in",
     "string_equals",
     "string_literal",
+    "timestamp_bound",
 ]
 
 
@@ -173,6 +175,49 @@ def date_bound(field: str, operator: str, value: date | datetime) -> str:
         )
     day = date(value.year, value.month, value.day)
     return f"{_checked_field(field)} {operator} '{day.isoformat()}'"
+
+
+def timestamp_bound(field: str, operator: str, value: datetime) -> str:
+    """Build an instant comparison such as
+    ``MetaData.LastUpdatedTime >= '2026-09-18T14:32:07-05:00'``.
+
+    Separate from ``date_bound`` so the TxnDate path never runs this code
+    (#33, AC-007-3). ``value`` must be an aware ``datetime``: a naive one
+    names no instant, so it is refused rather than guessed at.
+
+    The value is rebuilt from its integer fields and ``utcoffset()`` for the
+    reason ``date_bound`` gives: the text in the query comes from a type this
+    module picked, never from a subclass's ``isoformat``. Microseconds are
+    dropped. On a ``>=`` bound that widens the window by under a second,
+    which only redelivers.
+    """
+    if operator not in DATE_OPERATORS:
+        raise QboQueryError(f"Not a date comparison operator: {operator!r}")
+    if not isinstance(value, datetime):
+        raise QboQueryError(
+            f"{field} bound must be a datetime, got {type(value).__name__}"
+        )
+    offset = value.utcoffset()
+    if offset is None:
+        raise QboQueryError(f"{field} bound has no UTC offset: {value!r}")
+    if offset % timedelta(minutes=1):
+        raise QboQueryError(f"{field} bound offset is not whole minutes: {offset}")
+    rebuilt = datetime(
+        value.year,
+        value.month,
+        value.day,
+        value.hour,
+        value.minute,
+        value.second,
+        tzinfo=timezone(offset),
+    )
+    return f"{_checked_field(field)} {operator} '{rebuilt.isoformat()}'"
+
+
+def all_of(*clauses: str | None) -> str | None:
+    """Join the non-None clauses with `` AND ``; None when there are none."""
+    present = [c for c in clauses if c is not None]
+    return " AND ".join(present) if present else None
 
 
 def id_in(field: str, ids) -> str:

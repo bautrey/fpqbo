@@ -17,7 +17,7 @@ Call it *outside* the router's ``try`` block. Several handlers end in a bare
 this 422 into a "QBO API error" 500.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi.exceptions import RequestValidationError
 
@@ -100,7 +100,10 @@ def parse_timestamp_param(value: str | None, *, field: str) -> datetime | None:
     except ValueError:
         parsed = None
 
-    if parsed is not None and parsed.tzinfo is not None:
+    offset = parsed.utcoffset() if parsed is not None else None
+    # QuickBooks' literal carries +HH:MM, so an offset with seconds has no
+    # rendering there.
+    if offset is not None and not offset % timedelta(minutes=1):
         return parsed
 
     raise RequestValidationError(
