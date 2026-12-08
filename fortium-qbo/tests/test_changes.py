@@ -23,7 +23,7 @@ from app.exceptions import QboUnavailable
 from app.routers import changes
 from app.services.qbo_service import (
     CDC_DEFAULT_ENTITIES,
-    CDC_ENTITY_CAP,
+    CDC_RESPONSE_CAP,
     CDC_SUPPORTED_ENTITIES,
     QBOService,
 )
@@ -114,7 +114,7 @@ def test_named_entities_are_asked_for_exactly(monkeypatch):
 
 
 def test_a_group_at_the_cap_is_refused_not_returned(monkeypatch):
-    full = [{"Id": str(i)} for i in range(CDC_ENTITY_CAP)]
+    full = [{"Id": str(i)} for i in range(CDC_RESPONSE_CAP)]
     client = _FakeClient(_cdc(Invoice=[EDITED_INVOICE], Bill=full))
 
     with pytest.raises(QboUnavailable) as info:
@@ -122,10 +122,39 @@ def test_a_group_at_the_cap_is_refused_not_returned(monkeypatch):
     assert "Bill" in info.value.detail
 
 
+def test_groups_that_reach_the_cap_together_are_refused(monkeypatch):
+    """Intuit's 1,000 is for the whole answer, not each entity, so two groups
+    of 500 may already be a cut-short answer."""
+    half = CDC_RESPONSE_CAP // 2
+    client = _FakeClient(
+        _cdc(
+            Invoice=[{"Id": str(i)} for i in range(half)],
+            Bill=[{"Id": str(i)} for i in range(CDC_RESPONSE_CAP - half)],
+        )
+    )
+
+    with pytest.raises(QboUnavailable) as info:
+        asyncio.run(_svc(monkeypatch, client).get_changes(1, T))
+    assert f"Invoice {half}" in info.value.detail
+
+
+def test_groups_just_under_the_cap_together_are_returned(monkeypatch):
+    half = CDC_RESPONSE_CAP // 2
+    client = _FakeClient(
+        _cdc(
+            Invoice=[{"Id": str(i)} for i in range(half)],
+            Bill=[{"Id": str(i)} for i in range(CDC_RESPONSE_CAP - half - 1)],
+        )
+    )
+
+    rows = asyncio.run(_svc(monkeypatch, client).get_changes(1, T))
+    assert len(rows) == CDC_RESPONSE_CAP - 1
+
+
 def test_the_cap_refusal_never_advises_moving_since_forward(monkeypatch):
     """A later `since` skips the changes in between, so the advice must be to
     split `entities`, and it must say a list endpoint shows no deletions."""
-    full = [{"Id": str(i)} for i in range(CDC_ENTITY_CAP)]
+    full = [{"Id": str(i)} for i in range(CDC_RESPONSE_CAP)]
     client = _FakeClient(_cdc(Bill=full))
 
     with pytest.raises(QboUnavailable) as info:
@@ -154,11 +183,11 @@ def test_an_element_without_a_queryresponse_is_unavailable_not_empty(
 
 
 def test_a_group_under_the_cap_is_returned(monkeypatch):
-    under = [{"Id": str(i)} for i in range(CDC_ENTITY_CAP - 1)]
+    under = [{"Id": str(i)} for i in range(CDC_RESPONSE_CAP - 1)]
     client = _FakeClient(_cdc(Bill=under))
 
     rows = asyncio.run(_svc(monkeypatch, client).get_changes(1, T))
-    assert len(rows) == CDC_ENTITY_CAP - 1
+    assert len(rows) == CDC_RESPONSE_CAP - 1
 
 
 def test_a_quickbooks_refusal_is_raised_with_its_text(monkeypatch):
@@ -227,9 +256,7 @@ DEFAULT_ENTITY_LIST_ROUTES = {
     "PurchaseOrder": "/api/purchase-orders/",
     "RefundReceipt": "/api/refund-receipts/",
     "SalesReceipt": "/api/sales-receipts/",
-    "TaxAgency": "/api/tax/agencies",
     "Term": "/api/reference/terms",
-    "TimeActivity": "/api/time-activities/",
     "Transfer": "/api/transfers/",
     "Vendor": "/api/vendors/",
     "VendorCredit": "/api/vendor-credits/",
@@ -244,6 +271,16 @@ def test_every_default_entity_has_a_list_route():
     missing = {e: p for e, p in DEFAULT_ENTITY_LIST_ROUTES.items() if p not in paths}
     assert missing == {}
     assert set(CDC_DEFAULT_ENTITIES) <= CDC_SUPPORTED_ENTITIES
+
+
+# Intuit's CDC guide names these as not supported by CDC. Asking for one is
+# a 422 here, never a QuickBooks refusal later.
+CDC_EXCLUDED_BY_INTUIT = {"JournalCode", "TaxAgency", "TimeActivity", "TaxCode", "TaxRate"}
+
+
+def test_entities_intuit_excludes_from_cdc_are_not_accepted():
+    assert CDC_SUPPORTED_ENTITIES & CDC_EXCLUDED_BY_INTUIT == set()
+    assert set(CDC_DEFAULT_ENTITIES) & CDC_EXCLUDED_BY_INTUIT == set()
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +338,9 @@ def test_no_entities_means_the_default_set():
     assert service.calls[0]["entities"] is None
 
 
-@pytest.mark.parametrize("entities", ["Invoice,Widget", "Invoice,", "invoice"])
+@pytest.mark.parametrize(
+    "entities", ["Invoice,Widget", "Invoice,", "invoice", "Invoice,TimeActivity"]
+)
 def test_an_unknown_entity_is_422_and_reaches_no_service(entities):
     service = _ChangesService()
     res = _app(service).get(

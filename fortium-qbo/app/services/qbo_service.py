@@ -125,30 +125,33 @@ QBO_PAGE_ORDER_BY = "Id"
 BILL_PAYMENT_LINK_PREFIX = "BillPayment"
 
 # Change data capture (#33). The entity names QuickBooks' CDC endpoint
-# accepts, per Intuit's documentation; TRD-008 measures them on sandbox.
+# accepts. Intuit's CDC guide (developer.intuit.com, "Change data capture
+# operation", read 2026-12-08) excludes JournalCode, TaxAgency,
+# TimeActivity, TaxCode and TaxRate; TRD-008 measures the rest on sandbox.
 CDC_SUPPORTED_ENTITIES = frozenset({
     "Account", "Bill", "BillPayment", "Budget", "Class", "CreditMemo",
     "Customer", "Department", "Deposit", "Employee", "Estimate", "Invoice",
-    "Item", "JournalCode", "JournalEntry", "Payment", "PaymentMethod",
-    "Purchase", "PurchaseOrder", "RefundReceipt", "SalesReceipt", "TaxAgency",
-    "Term", "TimeActivity", "Transfer", "Vendor", "VendorCredit",
+    "Item", "JournalEntry", "Payment", "PaymentMethod", "Purchase",
+    "PurchaseOrder", "RefundReceipt", "SalesReceipt", "Term", "Transfer",
+    "Vendor", "VendorCredit",
 })
 
 # What `/api/changes` asks for when the caller names nothing: the supported
 # types that also have a list endpoint here, so every row can be re-read
-# through this API (PRD REQ-002). Budget and JournalCode have none.
+# through this API (PRD REQ-002). Budget has none.
 CDC_DEFAULT_ENTITIES = (
     "Account", "Bill", "BillPayment", "Class", "CreditMemo", "Customer",
     "Department", "Deposit", "Employee", "Estimate", "Invoice", "Item",
     "JournalEntry", "Payment", "PaymentMethod", "Purchase", "PurchaseOrder",
-    "RefundReceipt", "SalesReceipt", "TaxAgency", "Term", "TimeActivity",
-    "Transfer", "Vendor", "VendorCredit",
+    "RefundReceipt", "SalesReceipt", "Term", "Transfer", "Vendor",
+    "VendorCredit",
 )
 
-# Intuit caps one CDC response at 1,000 objects per entity, and says so
-# nowhere in the response. A group of that size may be cut short, so it is
-# refused rather than returned as if it were whole (Article II).
-CDC_ENTITY_CAP = 1000
+# Intuit caps one CDC response at 1,000 objects in total, across every
+# entity asked for, and says so nowhere in the response. An answer of that
+# size may be cut short, so it is refused rather than returned as if it were
+# whole (Article II).
+CDC_RESPONSE_CAP = 1000
 
 # Raw transport-level errors that indicate a transient network blip rather
 # than a deterministic client error. The SDK transports over `requests`
@@ -207,15 +210,16 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
     whatever QuickBooks sent, stub or entity.
 
     Raises:
-        QboUnavailable: the answer has no `CDCResponse`, or a group reached
-            `CDC_ENTITY_CAP` and may be cut short. No rows are returned.
+        QboUnavailable: the answer has no `CDCResponse`, or it holds
+            `CDC_RESPONSE_CAP` objects in total and may be cut short. No rows
+            are returned.
     """
     if not isinstance(result, dict) or "CDCResponse" not in result:
         raise QboUnavailable(
             "QuickBooks answered the change query without a CDCResponse, so "
             "what changed is unknown; retry."
         )
-    rows: list[dict[str, Any]] = []
+    groups: list[tuple[str, list]] = []
     for response in result["CDCResponse"]:
         # An element holding a Fault, or nothing, describes no changes; an
         # empty list from it would be read as "nothing changed".
@@ -227,28 +231,29 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
             )
         for group in response["QueryResponse"]:
             for entity, objects in group.items():
-                if not isinstance(objects, list):
-                    continue
-                if len(objects) >= CDC_ENTITY_CAP:
-                    raise QboUnavailable(
-                        f"QuickBooks returned {len(objects)} changed {entity} "
-                        f"records, its per-entity limit, so that list may be "
-                        f"cut short and nothing was returned. Ask again with "
-                        f"`entities` naming the other types without {entity}. "
-                        f"For {entity}, page `changed_since` on its list "
-                        f"endpoint where one exists; deletions do not appear "
-                        f"there."
-                    )
-                rows.extend(
-                    {
-                        "entity": entity,
-                        "id": obj.get("Id"),
-                        "deleted": obj.get("status") == "Deleted",
-                        "record": obj,
-                    }
-                    for obj in objects
-                )
-    return rows
+                if isinstance(objects, list):
+                    groups.append((entity, objects))
+    total = sum(len(objects) for _, objects in groups)
+    if total >= CDC_RESPONSE_CAP:
+        counts = ", ".join(f"{entity} {len(objects)}" for entity, objects in groups)
+        raise QboUnavailable(
+            f"QuickBooks returned {total} changed records ({counts}), its "
+            f"limit for one answer, so the answer may be cut short and nothing "
+            f"was returned. Ask again with `entities` split across several "
+            f"calls. A type that reaches the limit on its own can be paged "
+            f"with `changed_since` on its list endpoint where one exists; "
+            f"deletions do not appear there."
+        )
+    return [
+        {
+            "entity": entity,
+            "id": obj.get("Id"),
+            "deleted": obj.get("status") == "Deleted",
+            "record": obj,
+        }
+        for entity, objects in groups
+        for obj in objects
+    ]
 
 
 # token_status values meaning "do not even try this company" — a human has
@@ -3091,7 +3096,7 @@ class QBOService:
             HTTPException: QuickBooks refused the request (`qbo_refusal`), for
                 example a `since` outside its lookback window.
             QboUnavailable: the answer was a Fault the SDK discarded, had no
-                CDCResponse, or a group reached `CDC_ENTITY_CAP`.
+                CDCResponse, or the answer reached `CDC_RESPONSE_CAP`.
         """
         names = list(entities) if entities else list(CDC_DEFAULT_ENTITIES)
         since_text = timestamp_literal(since, label="since")
