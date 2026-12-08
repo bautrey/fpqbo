@@ -21,7 +21,7 @@ from datetime import datetime
 
 from fastapi.exceptions import RequestValidationError
 
-__all__ = ["parse_date_param"]
+__all__ = ["parse_date_param", "parse_timestamp_param"]
 
 
 def parse_date_param(value: str | None, *, field: str) -> datetime | None:
@@ -65,3 +65,56 @@ def parse_date_param(value: str | None, *, field: str) -> datetime | None:
                 }
             ]
         ) from None
+
+
+def parse_timestamp_param(value: str | None, *, field: str) -> datetime | None:
+    """Parse an instant query parameter (``changed_since``, ``since``).
+
+    ``MetaData.LastUpdatedTime`` is an instant, so the value must say which
+    zone it is in: ``Z`` or ``+HH:MM`` / ``-HH:MM``. A value without one
+    (a bare date included) is refused instead of being read as UTC or as the
+    server's local time. Either guess would silently move the window by the
+    caller's offset, and a sync would skip whatever was edited in that gap.
+
+    Call it outside the router's ``try`` for the reason the module docstring
+    gives.
+
+    Returns:
+        An aware ``datetime`` with the caller's offset kept as sent, or None
+        when ``value`` is None.
+
+    Raises:
+        RequestValidationError: the value is not a timestamp, or carries no
+            offset. Rendered as 422 in the same body shape as
+            ``parse_date_param``.
+    """
+    if value is None:
+        return None
+
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        parsed = None
+
+    if parsed is not None and parsed.tzinfo is not None:
+        return parsed
+
+    raise RequestValidationError(
+        [
+            {
+                "type": "datetime_parsing",
+                "loc": ("query", field),
+                "msg": (
+                    f"{field} must be an ISO 8601 timestamp with an explicit "
+                    "offset, e.g. 2026-09-18T14:32:07Z or "
+                    "2026-09-18T14:32:07-05:00; a value with no offset names "
+                    "no instant"
+                ),
+                "input": value,
+            }
+        ]
+    )
