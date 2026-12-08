@@ -167,6 +167,52 @@ def test_a_naive_changed_since_is_422_and_reaches_no_service(module, path):
     assert service.calls == []
 
 
+def _active_endpoints():
+    from app.routers import (
+        accounts,
+        customers,
+        departments,
+        employees,
+        items,
+        reference,
+        vendors,
+    )
+
+    return [
+        (accounts, "/accounts/"),
+        (customers, "/customers/"),
+        (departments, "/departments/"),
+        (employees, "/employees/"),
+        (items, "/items/"),
+        (reference, "/reference/payment-methods"),
+        (reference, "/reference/terms"),
+        (reference, "/reference/classes"),
+        (vendors, "/vendors/"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "module,path", _active_endpoints(), ids=[p for _, p in _active_endpoints()]
+)
+def test_a_delta_includes_deactivations_by_default(module, path):
+    """A record deactivated since the last sync was edited, so a delta must
+    carry it. With the old default (active only), it vanished from the delta
+    and a mirror kept it active forever."""
+    client, service = _client(module, PagedResult())
+
+    client.get(path, params={"company_id": 1, "changed_since": T_TEXT})
+    assert service.calls[-1][1]["active_only"] is False
+
+    client.get(path, params={"company_id": 1})
+    assert service.calls[-1][1]["active_only"] is True
+
+    client.get(
+        path,
+        params={"company_id": 1, "changed_since": T_TEXT, "active_only": "true"},
+    )
+    assert service.calls[-1][1]["active_only"] is True
+
+
 # ---------------------------------------------------------------------------
 # TRD-004: the array routes that cannot filter refuse, never ignore
 # ---------------------------------------------------------------------------

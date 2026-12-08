@@ -149,7 +149,10 @@ async def list_exchange_rates(
 async def list_payment_methods(
     response: Response,
     company_id: int = Query(..., description="QBO company ID"),
-    active_only: bool = Query(True, description="Only active payment methods"),
+    active_only: bool | None = Query(
+        None,
+        description="Only active payment methods. Default true; false when changed_since is set, so a record deactivated since then is returned",
+    ),
     max_results: int = Query(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
@@ -168,7 +171,9 @@ async def list_payment_methods(
     try:
         page = await qbo.get_payment_methods(
             company_id=company_id,
-            active_only=active_only,
+            active_only=(
+                active_only if active_only is not None else changed_since is None
+            ),
             max_results=max_results,
             offset=offset,
             changed_since=parsed_changed_since,
@@ -209,7 +214,10 @@ async def get_payment_method(
 async def list_terms(
     response: Response,
     company_id: int = Query(..., description="QBO company ID"),
-    active_only: bool = Query(True, description="Only active terms"),
+    active_only: bool | None = Query(
+        None,
+        description="Only active terms. Default true; false when changed_since is set, so a record deactivated since then is returned",
+    ),
     max_results: int = Query(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
@@ -228,7 +236,9 @@ async def list_terms(
     try:
         page = await qbo.get_terms(
             company_id=company_id,
-            active_only=active_only,
+            active_only=(
+                active_only if active_only is not None else changed_since is None
+            ),
             max_results=max_results,
             offset=offset,
             changed_since=parsed_changed_since,
@@ -269,7 +279,10 @@ async def get_term(
 async def list_classes(
     response: Response,
     company_id: int = Query(..., description="QBO company ID"),
-    active_only: bool = Query(True, description="Only active classes"),
+    active_only: bool | None = Query(
+        None,
+        description="Only active classes. Default true; false when changed_since is set, so a record deactivated since then is returned",
+    ),
     max_results: int = Query(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
@@ -288,7 +301,9 @@ async def list_classes(
     try:
         page = await qbo.get_classes(
             company_id=company_id,
-            active_only=active_only,
+            active_only=(
+                active_only if active_only is not None else changed_since is None
+            ),
             max_results=max_results,
             offset=offset,
             changed_since=parsed_changed_since,

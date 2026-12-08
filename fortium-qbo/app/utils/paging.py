@@ -187,7 +187,11 @@ CHANGED_SINCE_DESCRIPTION = (
     "Only records last edited at or after this instant (MetaData.LastUpdatedTime). "
     "ISO 8601 with an explicit offset, e.g. 2026-09-18T14:32:07Z or "
     "2026-09-18T14:32:07-05:00; a value without one is a 422. Separate from "
-    "start_date/end_date, which filter TxnDate. Deletions do not appear here."
+    "start_date/end_date, which filter TxnDate. Inactive records are included "
+    "unless active_only=true is sent, so a deactivation reaches you. Deletions "
+    "do not appear here. Take your next watermark before requesting the first "
+    "page, and upsert by Id: a record edited during your walk can repeat a row "
+    "across a page boundary, and is delivered again on your next run."
 )
 
 MAX_RESULTS_DESCRIPTION = (

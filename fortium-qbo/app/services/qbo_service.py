@@ -637,6 +637,16 @@ class QBOService:
         remove. Ordering by an ascending Id puts every insert past the cursor,
         where it can neither duplicate nor skip a row.
 
+        A `changed_since` filter (#33) adds a second way to enter the set: an
+        edit to an old, low-Id record moves it into the window mid-walk, before
+        the cursor, and the boundary row comes back twice. That is a duplicate,
+        never a skip. LastUpdatedTime only moves forward, so nothing leaves a
+        `>=` window, and the routes return inactive rows by default under
+        `changed_since`, so a deactivation cannot remove one either. The
+        record that entered is missed by this walk and caught by the next,
+        provided the caller's next watermark is taken before its first page.
+        That contract is stated in `CHANGED_SINCE_DESCRIPTION`.
+
         Both the filtered and unfiltered cases go through `where()` so exactly
         one ORDERBY spelling is ever sent. The SDK is internally inconsistent
         about it — `ListMixin.where()` emits ` ORDERBY `, `ListMixin.all()`
