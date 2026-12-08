@@ -14,7 +14,11 @@ from app.utils.paging import (
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
 )
-from app.utils.query_dates import parse_timestamp_param
+from app.utils.query_dates import (
+    CHANGED_SINCE_REFUSED_DESCRIPTION,
+    parse_timestamp_param,
+    refuse_changed_since,
+)
 
 router = APIRouter(
     prefix="/bill-payments",
@@ -68,9 +72,17 @@ async def list_bill_payments(
 async def get_bill_payments_by_bill(
     bill_id: int,
     company_id: int = Query(..., description="QBO company ID"),
+    changed_since: str | None = Query(
+        None, description=CHANGED_SINCE_REFUSED_DESCRIPTION
+    ),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """Get bill payments linked to a specific bill."""
+    refuse_changed_since(
+        changed_since,
+        reason="the result is exactly the payments this bill links, so there "
+        "is nothing to narrow",
+    )
     try:
         return await qbo.get_bill_payments_by_bill_id(company_id, bill_id)
     except HTTPException:

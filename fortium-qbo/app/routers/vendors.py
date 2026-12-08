@@ -17,7 +17,11 @@ from app.utils.paging import (
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
 )
-from app.utils.query_dates import parse_timestamp_param
+from app.utils.query_dates import (
+    CHANGED_SINCE_REFUSED_DESCRIPTION,
+    parse_timestamp_param,
+    refuse_changed_since,
+)
 
 router = APIRouter(
     prefix="/vendors",
@@ -75,6 +79,9 @@ async def lookup_vendors(
     email: str | None = Query(
         None, description="PrimaryEmailAddr, matched case-insensitively"
     ),
+    changed_since: str | None = Query(
+        None, description=CHANGED_SINCE_REFUSED_DESCRIPTION
+    ),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """Find vendors, active and inactive, by exact display name and/or email.
@@ -83,6 +90,11 @@ async def lookup_vendors(
     given a vendor must match both. 503 when the vendor list is too large to
     search completely, rather than a "no match" that may be wrong.
     """
+    refuse_changed_since(
+        changed_since,
+        reason="a lookup returns the exact matches for one name or email, so "
+        "there is nothing to narrow",
+    )
     if display_name is None and email is None:
         raise HTTPException(
             status_code=400, detail="Provide display_name, email, or both."

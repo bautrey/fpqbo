@@ -14,7 +14,11 @@ from app.utils.paging import (
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
 )
-from app.utils.query_dates import parse_timestamp_param
+from app.utils.query_dates import (
+    CHANGED_SINCE_REFUSED_DESCRIPTION,
+    parse_timestamp_param,
+    refuse_changed_since,
+)
 
 router = APIRouter(
     prefix="/reference",
@@ -99,6 +103,9 @@ async def list_exchange_rates(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
     ),
+    changed_since: str | None = Query(
+        None, description=CHANGED_SINCE_REFUSED_DESCRIPTION
+    ),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List exchange rates, and say whether that is all of them.
@@ -114,6 +121,11 @@ async def list_exchange_rates(
     `max_results` is the only lever, and it caps at 1000 — which FOR-138
     already hits, so this endpoint is losing rows today.
     """
+    refuse_changed_since(
+        changed_since,
+        reason="exchange rates carry no Id and the query takes no filter "
+        "(#42); read the list whole",
+    )
     try:
         page = await qbo.get_exchange_rates(
             company_id=company_id,

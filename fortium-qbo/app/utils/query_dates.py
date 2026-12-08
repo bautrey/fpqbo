@@ -21,7 +21,17 @@ from datetime import datetime, timedelta
 
 from fastapi.exceptions import RequestValidationError
 
-__all__ = ["parse_date_param", "parse_timestamp_param"]
+__all__ = [
+    "CHANGED_SINCE_REFUSED_DESCRIPTION",
+    "parse_date_param",
+    "parse_timestamp_param",
+    "refuse_changed_since",
+]
+
+CHANGED_SINCE_REFUSED_DESCRIPTION = (
+    "Not supported on this endpoint: any value is a 422. Declared so that it "
+    "is refused rather than silently ignored."
+)
 
 
 def parse_date_param(value: str | None, *, field: str) -> datetime | None:
@@ -117,6 +127,28 @@ def parse_timestamp_param(value: str | None, *, field: str) -> datetime | None:
                     "2026-09-18T14:32:07-05:00; a value with no offset names "
                     "no instant"
                 ),
+                "input": value,
+            }
+        ]
+    )
+
+
+def refuse_changed_since(value: str | None, *, reason: str) -> None:
+    """Answer 422 when ``changed_since`` reaches a route that cannot filter.
+
+    FastAPI drops an undeclared query parameter without a word, so a route
+    that ignored ``changed_since`` would hand back a full pull to a caller who
+    asked for a delta (#33, AC-004-2). The route declares the parameter and
+    calls this first, before any other check or QuickBooks call.
+    """
+    if value is None:
+        return
+    raise RequestValidationError(
+        [
+            {
+                "type": "changed_since_unsupported",
+                "loc": ("query", "changed_since"),
+                "msg": f"changed_since is not supported on this endpoint: {reason}",
                 "input": value,
             }
         ]

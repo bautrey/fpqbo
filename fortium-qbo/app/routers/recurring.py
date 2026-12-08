@@ -11,6 +11,10 @@ from app.utils.paging import (
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
 )
+from app.utils.query_dates import (
+    CHANGED_SINCE_REFUSED_DESCRIPTION,
+    refuse_changed_since,
+)
 
 router = APIRouter(
     prefix="/recurring-transactions",
@@ -43,6 +47,9 @@ async def list_recurring_transactions(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
     ),
+    changed_since: str | None = Query(
+        None, description=CHANGED_SINCE_REFUSED_DESCRIPTION
+    ),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List recurring transactions, and say whether that is all of them.
@@ -56,6 +63,11 @@ async def list_recurring_transactions(
     left over. In production the connected companies hold 14, 0, 0 and 0 of
     these, so a default request returns all of them.
     """
+    refuse_changed_since(
+        changed_since,
+        reason="recurring transactions carry no Id and the query takes no "
+        "filter (#20); read the list whole",
+    )
     try:
         page = await qbo.get_recurring_transactions(
             company_id=company_id,

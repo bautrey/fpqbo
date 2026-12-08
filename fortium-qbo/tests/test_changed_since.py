@@ -165,3 +165,82 @@ def test_a_naive_changed_since_is_422_and_reaches_no_service(module, path):
     assert err["loc"] == ["query", "changed_since"]
     assert "offset" in err["msg"]
     assert service.calls == []
+
+
+# ---------------------------------------------------------------------------
+# TRD-004: the array routes that cannot filter refuse, never ignore
+# ---------------------------------------------------------------------------
+
+# Every array GET under /api/ that does not filter on changed_since, with the
+# reason it cannot. FastAPI drops an undeclared query parameter in silence,
+# so each of these declares changed_since and answers 422 when it is sent:
+# a caller who asked for "changed since" must not get a full pull back.
+CHANGED_SINCE_REFUSED = {
+    # No top-level Id to order by (#20, #42), and the service method takes
+    # no clause: there is no query to add a bound to.
+    "/api/recurring-transactions/": "no Id, unpageable",
+    "/api/reference/exchange-rates": "no Id, unpageable",
+    # Bounded by one bill's linked payments, or by one name: the caller
+    # already named the rows, so "changed since" narrows nothing.
+    "/api/bill-payments/by-bill/{bill_id}": "bounded by the bill",
+    "/api/vendors/lookup": "bounded by one name or email",
+    "/api/accounts/lookup": "bounded by one name",
+}
+
+
+def _refusing():
+    from app.routers import accounts, bill_payments, recurring, reference, vendors
+
+    return [
+        (recurring, "/recurring-transactions/", {}),
+        (reference, "/reference/exchange-rates", {}),
+        (bill_payments, "/bill-payments/by-bill/7", {}),
+        (vendors, "/vendors/lookup", {"display_name": "Acme"}),
+        (accounts, "/accounts/lookup", {"name": "Sales"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "module,path,extra", _refusing(), ids=[p for _, p, _ in _refusing()]
+)
+def test_a_route_that_cannot_filter_refuses_changed_since(module, path, extra):
+    client, service = _client(module, PagedResult())
+
+    res = client.get(
+        path, params={"company_id": 1, "changed_since": T_TEXT, **extra}
+    )
+
+    assert res.status_code == 422, res.text
+    (err,) = res.json()["detail"]
+    assert err["loc"] == ["query", "changed_since"]
+    assert "not supported" in err["msg"]
+    assert service.calls == []
+
+
+def test_every_array_route_filters_or_refuses_changed_since():
+    """A new array route without changed_since fails here, naming it."""
+    from tests.test_result_paging import _api_list_routes
+
+    routes = _api_list_routes()
+    assert len(routes) >= 35, f"only found {len(routes)} list routes"
+
+    def params(route):
+        return {p.name for p in route.dependant.query_params}
+
+    undeclared = sorted(r.path for r in routes if "changed_since" not in params(r))
+    assert undeclared == [], (
+        f"array routes that silently ignore changed_since: {undeclared}. "
+        "Filter on it, or declare it, refuse it with a 422 and add the route "
+        "to CHANGED_SINCE_REFUSED with the reason."
+    )
+
+    # A route that pages filters; one that does not page is a named refusal.
+    refusing = {r.path for r in routes if "offset" not in params(r)}
+    assert refusing == set(CHANGED_SINCE_REFUSED)
+
+
+def test_every_refused_route_still_exists():
+    from tests.test_result_paging import _api_list_routes
+
+    paths = {r.path for r in _api_list_routes()}
+    assert set(CHANGED_SINCE_REFUSED) <= paths

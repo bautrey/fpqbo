@@ -17,7 +17,11 @@ from app.utils.paging import (
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
 )
-from app.utils.query_dates import parse_timestamp_param
+from app.utils.query_dates import (
+    CHANGED_SINCE_REFUSED_DESCRIPTION,
+    parse_timestamp_param,
+    refuse_changed_since,
+)
 
 router = APIRouter(
     prefix="/accounts",
@@ -73,6 +77,9 @@ async def list_accounts(
 async def lookup_accounts(
     company_id: int = Query(..., description="QBO company ID"),
     name: str = Query(..., description="Exact account Name"),
+    changed_since: str | None = Query(
+        None, description=CHANGED_SINCE_REFUSED_DESCRIPTION
+    ),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """Find accounts, active and inactive, by exact name.
@@ -80,6 +87,11 @@ async def lookup_accounts(
     Names repeat under different parents, so every match is returned; read
     FullyQualifiedName and ParentRef to tell them apart.
     """
+    refuse_changed_since(
+        changed_since,
+        reason="a lookup returns the exact matches for one name, so there is "
+        "nothing to narrow",
+    )
     if not name.strip():
         raise HTTPException(status_code=400, detail="name cannot be blank.")
     try:
