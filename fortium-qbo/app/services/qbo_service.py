@@ -230,6 +230,14 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
                 "unknown; retry."
             )
         for group in response["QueryResponse"]:
+            # A group can carry its own Fault for one entity while the others
+            # answer; skipping it would read that entity as unchanged.
+            if not isinstance(group, dict) or "Fault" in group:
+                raise QboUnavailable(
+                    "QuickBooks failed part of the change query "
+                    f"({group.get('Fault') if isinstance(group, dict) else group!r}), "
+                    "so what changed is unknown; retry."
+                )
             for entity, objects in group.items():
                 if isinstance(objects, list):
                     groups.append((entity, objects))

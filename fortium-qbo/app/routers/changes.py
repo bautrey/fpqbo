@@ -109,7 +109,8 @@ async def list_changes(
     Each row is `{"entity", "id", "deleted", "record"}`. Deletions appear
     here and nowhere else. QuickBooks keeps about 30 days of changes; a
     `since` older than that is QuickBooks' refusal, never an empty list.
-    503 when an entity reaches QuickBooks' 1,000-row limit for one answer.
+    503 when the answer reaches QuickBooks' 1,000-object limit, counted
+    across every entity asked for.
     """
     request_start = utcnow()
     refuse_changed_since(

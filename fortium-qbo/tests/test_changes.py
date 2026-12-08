@@ -170,8 +170,19 @@ def test_the_cap_refusal_never_advises_moving_since_forward(monkeypatch):
     [
         {"CDCResponse": [{"Fault": {"Error": [{"code": "10000"}]}}]},
         {"CDCResponse": [{}]},
+        {
+            "CDCResponse": [
+                {
+                    "QueryResponse": [
+                        {"Invoice": [EDITED_INVOICE]},
+                        {"Fault": {"Error": [{"code": "5000"}], "type": "ValidationFault"}},
+                    ]
+                }
+            ]
+        },
+        {"CDCResponse": [{"QueryResponse": ["not a group"]}]},
     ],
-    ids=["fault-in-element", "no-queryresponse"],
+    ids=["fault-in-element", "no-queryresponse", "fault-in-group", "group-not-a-dict"],
 )
 def test_an_element_without_a_queryresponse_is_unavailable_not_empty(
     monkeypatch, answer
