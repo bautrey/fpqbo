@@ -8,10 +8,16 @@ from app.routers._qbo_write import run_qbo_write
 from app.services.qbo_service import QBOService, get_qbo_service
 from app.utils.paging import (
     MAX_RESULTS_DESCRIPTION,
+    CHANGED_SINCE_DESCRIPTION,
     OFFSET_DESCRIPTION,
     PAGING_RESPONSE_HEADERS,
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
+)
+from app.utils.query_dates import (
+    CHANGED_SINCE_REFUSED_DESCRIPTION,
+    parse_timestamp_param,
+    refuse_changed_since,
 )
 
 router = APIRouter(
@@ -40,6 +46,7 @@ async def list_company_currencies(
         description=MAX_RESULTS_DESCRIPTION,
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List one page of company currencies.
@@ -48,11 +55,13 @@ async def list_company_currencies(
     and read `X-Has-More` / `X-Total-Count` to tell a partial answer from a
     whole one.
     """
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_company_currencies(
             company_id=company_id,
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise
@@ -94,6 +103,9 @@ async def list_exchange_rates(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
     ),
+    changed_since: str | None = Query(
+        None, description=CHANGED_SINCE_REFUSED_DESCRIPTION
+    ),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List exchange rates, and say whether that is all of them.
@@ -109,6 +121,11 @@ async def list_exchange_rates(
     `max_results` is the only lever, and it caps at 1000 — which FOR-138
     already hits, so this endpoint is losing rows today.
     """
+    refuse_changed_since(
+        changed_since,
+        reason="exchange rates carry no Id and the query takes no filter "
+        "(#42); read the list whole",
+    )
     try:
         page = await qbo.get_exchange_rates(
             company_id=company_id,
@@ -132,12 +149,16 @@ async def list_exchange_rates(
 async def list_payment_methods(
     response: Response,
     company_id: int = Query(..., description="QBO company ID"),
-    active_only: bool = Query(True, description="Only active payment methods"),
+    active_only: bool | None = Query(
+        None,
+        description="Only active payment methods. Default true; false when changed_since is set, so a record deactivated since then is returned",
+    ),
     max_results: int = Query(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List one page of payment methods.
@@ -146,12 +167,16 @@ async def list_payment_methods(
     and read `X-Has-More` / `X-Total-Count` to tell a partial answer from a
     whole one.
     """
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_payment_methods(
             company_id=company_id,
-            active_only=active_only,
+            active_only=(
+                active_only if active_only is not None else changed_since is None
+            ),
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise
@@ -189,12 +214,16 @@ async def get_payment_method(
 async def list_terms(
     response: Response,
     company_id: int = Query(..., description="QBO company ID"),
-    active_only: bool = Query(True, description="Only active terms"),
+    active_only: bool | None = Query(
+        None,
+        description="Only active terms. Default true; false when changed_since is set, so a record deactivated since then is returned",
+    ),
     max_results: int = Query(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List one page of terms.
@@ -203,12 +232,16 @@ async def list_terms(
     and read `X-Has-More` / `X-Total-Count` to tell a partial answer from a
     whole one.
     """
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_terms(
             company_id=company_id,
-            active_only=active_only,
+            active_only=(
+                active_only if active_only is not None else changed_since is None
+            ),
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise
@@ -246,12 +279,16 @@ async def get_term(
 async def list_classes(
     response: Response,
     company_id: int = Query(..., description="QBO company ID"),
-    active_only: bool = Query(True, description="Only active classes"),
+    active_only: bool | None = Query(
+        None,
+        description="Only active classes. Default true; false when changed_since is set, so a record deactivated since then is returned",
+    ),
     max_results: int = Query(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE,
         description=MAX_RESULTS_DESCRIPTION,
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List one page of tracking classes.
@@ -260,12 +297,16 @@ async def list_classes(
     and read `X-Has-More` / `X-Total-Count` to tell a partial answer from a
     whole one.
     """
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_classes(
             company_id=company_id,
-            active_only=active_only,
+            active_only=(
+                active_only if active_only is not None else changed_since is None
+            ),
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise
@@ -332,6 +373,7 @@ async def list_customer_types(
         description=MAX_RESULTS_DESCRIPTION,
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List one page of customer types.
@@ -340,11 +382,13 @@ async def list_customer_types(
     and read `X-Has-More` / `X-Total-Count` to tell a partial answer from a
     whole one.
     """
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_customer_types(
             company_id=company_id,
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise

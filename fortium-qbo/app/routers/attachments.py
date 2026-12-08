@@ -7,11 +7,13 @@ from app.dependencies import verify_api_key
 from app.services.qbo_service import QBOService, get_qbo_service
 from app.utils.paging import (
     MAX_RESULTS_DESCRIPTION,
+    CHANGED_SINCE_DESCRIPTION,
     OFFSET_DESCRIPTION,
     PAGING_RESPONSE_HEADERS,
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
 )
+from app.utils.query_dates import parse_timestamp_param
 
 router = APIRouter(
     prefix="/attachments",
@@ -37,6 +39,7 @@ async def list_attachments(
         description=MAX_RESULTS_DESCRIPTION,
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List one page of attachments.
@@ -45,11 +48,13 @@ async def list_attachments(
     and read `X-Has-More` / `X-Total-Count` to tell a partial answer from a
     whole one.
     """
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_attachables(
             company_id=company_id,
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise

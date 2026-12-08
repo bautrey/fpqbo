@@ -69,7 +69,14 @@ from fastapi import HTTPException
 
 from app.exceptions import QboBadPayload, QboCompanyDisconnected, QboNotFound, QboUnavailable
 from app.utils.paging import QBO_MAX_PAGE_SIZE, PagedResult
-from app.utils.qbo_query import boolean_equals, date_bound, id_in, string_equals
+from app.utils.qbo_query import (
+    all_of,
+    boolean_equals,
+    date_bound,
+    id_in,
+    string_equals,
+    timestamp_bound,
+)
 from app.utils.token_status import apply_token_expiries
 from app.utils.clock import as_utc, utcnow
 
@@ -150,6 +157,18 @@ def _txn_date_clause(
     if end_date:
         clauses.append(date_bound("TxnDate", "<=", end_date))
     return " AND ".join(clauses) if clauses else None
+
+
+def _changed_since_clause(changed_since: datetime | None) -> str | None:
+    """Build the `changed_since` bound on MetaData.LastUpdatedTime (#33).
+
+    Separate from `_txn_date_clause`: TxnDate is the date a transaction is
+    dated, LastUpdatedTime the instant it was last edited, and an invoice
+    dated 2014 and corrected yesterday is in one window and not the other.
+    """
+    if changed_since is None:
+        return None
+    return timestamp_bound("MetaData.LastUpdatedTime", ">=", changed_since)
 
 
 # token_status values meaning "do not even try this company" — a human has
@@ -618,6 +637,16 @@ class QBOService:
         remove. Ordering by an ascending Id puts every insert past the cursor,
         where it can neither duplicate nor skip a row.
 
+        A `changed_since` filter (#33) adds a second way to enter the set: an
+        edit to an old, low-Id record moves it into the window mid-walk, before
+        the cursor, and the boundary row comes back twice. That is a duplicate,
+        never a skip. LastUpdatedTime only moves forward, so nothing leaves a
+        `>=` window, and the routes return inactive rows by default under
+        `changed_since`, so a deactivation cannot remove one either. The
+        record that entered is missed by this walk and caught by the next,
+        provided the caller's next watermark is taken before its first page.
+        That contract is stated in `CHANGED_SINCE_DESCRIPTION`.
+
         Both the filtered and unfiltered cases go through `where()` so exactly
         one ORDERBY spelling is ever sent. The SDK is internally inconsistent
         about it — `ListMixin.where()` emits ` ORDERBY `, `ListMixin.all()`
@@ -962,6 +991,7 @@ class QBOService:
         end_date: datetime | None = None,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of invoices, optionally filtered by date range."""
         company = self._get_company(company_id)
@@ -969,7 +999,7 @@ class QBOService:
         return await self._fetch_page(
             Invoice,
             client=client,
-            clause=_txn_date_clause(start_date, end_date),
+            clause=all_of(_txn_date_clause(start_date, end_date), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_invoices",
@@ -1022,6 +1052,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the customer list."""
         company = self._get_company(company_id)
@@ -1029,7 +1060,7 @@ class QBOService:
         return await self._fetch_page(
             Customer,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_customers",
@@ -1052,6 +1083,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of vendors, optionally limited to active ones."""
         company = self._get_company(company_id)
@@ -1059,7 +1091,7 @@ class QBOService:
         return await self._fetch_page(
             Vendor,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_vendors",
@@ -1349,6 +1381,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the chart of accounts."""
         company = self._get_company(company_id)
@@ -1356,7 +1389,7 @@ class QBOService:
         return await self._fetch_page(
             Account,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_accounts",
@@ -1504,6 +1537,7 @@ class QBOService:
         end_date: datetime | None = None,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of bills, optionally filtered by date range."""
         company = self._get_company(company_id)
@@ -1511,7 +1545,7 @@ class QBOService:
         return await self._fetch_page(
             Bill,
             client=client,
-            clause=_txn_date_clause(start_date, end_date),
+            clause=all_of(_txn_date_clause(start_date, end_date), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_bills",
@@ -1694,6 +1728,7 @@ class QBOService:
         end_date: datetime | None = None,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of payments, optionally filtered by date range."""
         company = self._get_company(company_id)
@@ -1701,7 +1736,7 @@ class QBOService:
         return await self._fetch_page(
             Payment,
             client=client,
-            clause=_txn_date_clause(start_date, end_date),
+            clause=all_of(_txn_date_clause(start_date, end_date), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_payments",
@@ -1851,6 +1886,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of bill payments."""
         company = self._get_company(company_id)
@@ -1858,7 +1894,7 @@ class QBOService:
         return await self._fetch_page(
             BillPayment,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_bill_payments",
@@ -2168,6 +2204,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of credit memos."""
         company = self._get_company(company_id)
@@ -2175,7 +2212,7 @@ class QBOService:
         return await self._fetch_page(
             CreditMemo,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_credit_memos",
@@ -2200,6 +2237,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of deposits."""
         company = self._get_company(company_id)
@@ -2207,7 +2245,7 @@ class QBOService:
         return await self._fetch_page(
             Deposit,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_deposits",
@@ -2232,6 +2270,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of estimates."""
         company = self._get_company(company_id)
@@ -2239,7 +2278,7 @@ class QBOService:
         return await self._fetch_page(
             Estimate,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_estimates",
@@ -2264,6 +2303,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of journal entries."""
         company = self._get_company(company_id)
@@ -2271,7 +2311,7 @@ class QBOService:
         return await self._fetch_page(
             JournalEntry,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_journal_entries",
@@ -2431,6 +2471,7 @@ class QBOService:
         end_date: datetime | None = None,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of purchases, optionally filtered by date range."""
         company = self._get_company(company_id)
@@ -2438,7 +2479,7 @@ class QBOService:
         return await self._fetch_page(
             Purchase,
             client=client,
-            clause=_txn_date_clause(start_date, end_date),
+            clause=all_of(_txn_date_clause(start_date, end_date), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_purchases",
@@ -2463,6 +2504,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of purchase orders."""
         company = self._get_company(company_id)
@@ -2470,7 +2512,7 @@ class QBOService:
         return await self._fetch_page(
             PurchaseOrder,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_purchase_orders",
@@ -2495,6 +2537,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of refund receipts."""
         company = self._get_company(company_id)
@@ -2502,7 +2545,7 @@ class QBOService:
         return await self._fetch_page(
             RefundReceipt,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_refund_receipts",
@@ -2527,6 +2570,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of sales receipts."""
         company = self._get_company(company_id)
@@ -2534,7 +2578,7 @@ class QBOService:
         return await self._fetch_page(
             SalesReceipt,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_sales_receipts",
@@ -2559,6 +2603,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of transfers."""
         company = self._get_company(company_id)
@@ -2566,7 +2611,7 @@ class QBOService:
         return await self._fetch_page(
             Transfer,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_transfers",
@@ -2592,6 +2637,7 @@ class QBOService:
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
         doc_number: str | None = None,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of vendor credits,optionally those with one DocNumber."""
         company = self._get_company(company_id)
@@ -2599,7 +2645,7 @@ class QBOService:
         return await self._fetch_page(
             VendorCredit,
             client=client,
-            clause=string_equals("DocNumber", doc_number) if doc_number is not None else None,
+            clause=all_of(string_equals("DocNumber", doc_number) if doc_number is not None else None, _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_vendor_credits",
@@ -2786,6 +2832,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the item (product/service) list."""
         company = self._get_company(company_id)
@@ -2793,7 +2840,7 @@ class QBOService:
         return await self._fetch_page(
             Item,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_items",
@@ -2819,6 +2866,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the employee list."""
         company = self._get_company(company_id)
@@ -2826,7 +2874,7 @@ class QBOService:
         return await self._fetch_page(
             Employee,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_employees",
@@ -2852,6 +2900,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the department list."""
         company = self._get_company(company_id)
@@ -2859,7 +2908,7 @@ class QBOService:
         return await self._fetch_page(
             Department,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_departments",
@@ -2884,6 +2933,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of time activities."""
         company = self._get_company(company_id)
@@ -2891,7 +2941,7 @@ class QBOService:
         return await self._fetch_page(
             TimeActivity,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_time_activities",
@@ -2949,6 +2999,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the tax-agency list."""
         company = self._get_company(company_id)
@@ -2956,7 +3007,7 @@ class QBOService:
         return await self._fetch_page(
             TaxAgency,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_tax_agencies",
@@ -2981,6 +3032,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the tax-code list."""
         company = self._get_company(company_id)
@@ -2988,7 +3040,7 @@ class QBOService:
         return await self._fetch_page(
             TaxCode,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_tax_codes",
@@ -3013,6 +3065,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the tax-rate list."""
         company = self._get_company(company_id)
@@ -3020,7 +3073,7 @@ class QBOService:
         return await self._fetch_page(
             TaxRate,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_tax_rates",
@@ -3045,6 +3098,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the company-currency list."""
         company = self._get_company(company_id)
@@ -3052,7 +3106,7 @@ class QBOService:
         return await self._fetch_page(
             CompanyCurrency,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_company_currencies",
@@ -3100,6 +3154,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the payment-method list."""
         company = self._get_company(company_id)
@@ -3107,7 +3162,7 @@ class QBOService:
         return await self._fetch_page(
             PaymentMethod,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_payment_methods",
@@ -3133,6 +3188,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the terms list."""
         company = self._get_company(company_id)
@@ -3140,7 +3196,7 @@ class QBOService:
         return await self._fetch_page(
             Term,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_terms",
@@ -3166,6 +3222,7 @@ class QBOService:
         active_only: bool = True,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the tracking-class list."""
         company = self._get_company(company_id)
@@ -3173,7 +3230,7 @@ class QBOService:
         return await self._fetch_page(
             TrackingClass,
             client=client,
-            clause=_active_clause(active_only),
+            clause=all_of(_active_clause(active_only), _changed_since_clause(changed_since)),
             offset=offset,
             limit=max_results,
             op="get_classes",
@@ -3258,6 +3315,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the customer-type list."""
         company = self._get_company(company_id)
@@ -3265,7 +3323,7 @@ class QBOService:
         return await self._fetch_page(
             CustomerType,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_customer_types",
@@ -3290,6 +3348,7 @@ class QBOService:
         company_id: int,
         max_results: int = QBO_MAX_PAGE_SIZE,
         offset: int = 0,
+        changed_since: datetime | None = None,
     ) -> PagedResult:
         """Get one page of the attachment list."""
         company = self._get_company(company_id)
@@ -3297,7 +3356,7 @@ class QBOService:
         return await self._fetch_page(
             Attachable,
             client=client,
-            clause=None,
+            clause=_changed_since_clause(changed_since),
             offset=offset,
             limit=max_results,
             op="get_attachables",

@@ -8,10 +8,16 @@ from app.routers._qbo_write import run_qbo_write
 from app.services.qbo_service import QBOService, get_qbo_service
 from app.utils.paging import (
     MAX_RESULTS_DESCRIPTION,
+    CHANGED_SINCE_DESCRIPTION,
     OFFSET_DESCRIPTION,
     PAGING_RESPONSE_HEADERS,
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
+)
+from app.utils.query_dates import (
+    CHANGED_SINCE_REFUSED_DESCRIPTION,
+    parse_timestamp_param,
+    refuse_changed_since,
 )
 
 router = APIRouter(
@@ -37,6 +43,7 @@ async def list_bill_payments(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE, description=MAX_RESULTS_DESCRIPTION
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List bill payments.
@@ -45,11 +52,13 @@ async def list_bill_payments(
     `offset`, and read `X-Has-More` / `X-Total-Count` to tell a partial
     answer from a whole one.
     """
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_bill_payments(
             company_id=company_id,
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise
@@ -63,9 +72,17 @@ async def list_bill_payments(
 async def get_bill_payments_by_bill(
     bill_id: int,
     company_id: int = Query(..., description="QBO company ID"),
+    changed_since: str | None = Query(
+        None, description=CHANGED_SINCE_REFUSED_DESCRIPTION
+    ),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """Get bill payments linked to a specific bill."""
+    refuse_changed_since(
+        changed_since,
+        reason="the result is exactly the payments this bill links, so there "
+        "is nothing to narrow",
+    )
     try:
         return await qbo.get_bill_payments_by_bill_id(company_id, bill_id)
     except HTTPException:
