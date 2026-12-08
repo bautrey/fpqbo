@@ -112,6 +112,7 @@ All `/api/*` endpoints require `X-API-Key` header.
 | GET | `/api/reference/customer-types` | List customer types |
 | GET | `/api/attachments/` | List attachments |
 | GET | `/api/recurring-transactions/` | List recurring transactions |
+| GET | `/api/changes` | Records QuickBooks changed or deleted since `since` (required), one `{entity, id, deleted, record}` row each; optional `entities=Invoice,Bill`; next `since` is the `X-Changes-Watermark` header |
 | GET | `/api/reports/trial-balance` | Trial Balance report |
 | GET | `/api/reports/balance-sheet` | Balance Sheet report |
 | GET | `/api/reports/profit-and-loss` | P&L report |
@@ -144,6 +145,8 @@ All `/api/*` endpoints require `X-API-Key` header.
 **Write-route error codes:** when QBO refuses a write that goes through `run_qbo_write` (every create, vendor/account activate and deactivate, payment and bill-payment void, vendor-credit delete), the route answers 400 with `detail` = `QBO refused: <QBO's own text>`. A stale SyncToken (5010) is 409, a throttle (3001) is 503. Auth, severe, unsupported and not-found faults stay 500 `QBO API error: ...`. Before 2026-11-25 all of these were 500. Bill update, bill delete, invoice delete and journal-entry void still have their own handlers and answer a refusal with 500 (#86). On a create, a 400 without the `QBO refused:` prefix means the payload failed before anything was sent. Once `save()` starts, anything other than a Fault QBO returned answers 500 `QBO API error: The <entity> create may have reached QuickBooks, ... Re-read before retrying.` That includes the SDK's code-10000 HTTP or JSON errors. Never retry a create on that 500 without re-reading first, or pass a Request-Id where the route takes one (#89).
 
 **`active_only=false`** returns inactive rows too (it sends `Active IN (true, false)`; before 2026-11-24 it sent no Active filter and QBO hid inactive rows).
+
+**Incremental sync (#33):** every paged list endpoint takes `changed_since`, an ISO 8601 instant with an explicit offset (`2026-09-18T14:32:07Z`), and returns only records whose `MetaData.LastUpdatedTime` is at or after it. A value without an offset is a 422. It is separate from `start_date`/`end_date`, which filter `TxnDate`. Under `changed_since` the Active-filtered lists include inactive rows unless `active_only=true` is sent. Deletions never appear on a list endpoint; `GET /api/changes` reports them, for about the last 30 days. Its watermark is taken 120 seconds before the request started, so rows edited near it come back on the next call: upsert by entity and id, never append. The routes that cannot filter (`/api/recurring-transactions/`, `/api/reference/exchange-rates`, `/api/bill-payments/by-bill/{id}`, the two lookups, `/api/changes`) answer `changed_since` with a 422.
 
 All list endpoints also have `GET /{id}` variants for fetching by ID (except exchange rates, company info, and preferences).
 
