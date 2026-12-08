@@ -183,6 +183,13 @@ OFFSET_DESCRIPTION = (
     "raising max_results. See the X-Has-More / X-Next-Offset response headers."
 )
 
+CHANGED_SINCE_DESCRIPTION = (
+    "Only records last edited at or after this instant (MetaData.LastUpdatedTime). "
+    "ISO 8601 with an explicit offset, e.g. 2026-09-18T14:32:07Z or "
+    "2026-09-18T14:32:07-05:00; a value without one is a 422. Separate from "
+    "start_date/end_date, which filter TxnDate. Deletions do not appear here."
+)
+
 MAX_RESULTS_DESCRIPTION = (
     f"Rows to return, up to QuickBooks' per-query ceiling of {QBO_MAX_PAGE_SIZE}. "
     "A full page does not mean the result set ended — read X-Has-More."

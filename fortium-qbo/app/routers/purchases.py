@@ -7,12 +7,13 @@ from app.dependencies import verify_api_key
 from app.services.qbo_service import QBOService, get_qbo_service
 from app.utils.paging import (
     MAX_RESULTS_DESCRIPTION,
+    CHANGED_SINCE_DESCRIPTION,
     OFFSET_DESCRIPTION,
     PAGING_RESPONSE_HEADERS,
     QBO_MAX_PAGE_SIZE,
     apply_paging_headers,
 )
-from app.utils.query_dates import parse_date_param
+from app.utils.query_dates import parse_date_param, parse_timestamp_param
 
 router = APIRouter(
     prefix="/purchases",
@@ -43,6 +44,7 @@ async def list_purchases(
         QBO_MAX_PAGE_SIZE, ge=1, le=QBO_MAX_PAGE_SIZE, description=MAX_RESULTS_DESCRIPTION
     ),
     offset: int = Query(0, ge=0, description=OFFSET_DESCRIPTION),
+    changed_since: str | None = Query(None, description=CHANGED_SINCE_DESCRIPTION),
     qbo: QBOService = Depends(_get_service),
 ) -> list[dict[str, Any]]:
     """List purchases, optionally filtered by date range.
@@ -53,6 +55,7 @@ async def list_purchases(
     # Parsed before the try: the catch-all below would rewrite a 422 into a 500.
     parsed_start = parse_date_param(start_date, field="start_date")
     parsed_end = parse_date_param(end_date, field="end_date")
+    parsed_changed_since = parse_timestamp_param(changed_since, field="changed_since")
     try:
         page = await qbo.get_purchases(
             company_id=company_id,
@@ -60,6 +63,7 @@ async def list_purchases(
             end_date=parsed_end,
             max_results=max_results,
             offset=offset,
+            changed_since=parsed_changed_since,
         )
     except HTTPException:
         raise
