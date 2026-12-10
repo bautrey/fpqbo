@@ -1,0 +1,110 @@
+"""The auth dependencies must never block the event loop on the database.
+
+Outage 2026-12-10 23:05Z: a burst of concurrent requests exhausted the
+SQLAlchemy pool (3 + 2 overflow). `verify_api_key` was `async def` but made a
+blocking `db.execute`, so the pool wait (up to 30s) ran on the event loop and
+froze the whole process: the requests already holding connections could not
+finish and release them, and `/health` itself timed out. Each waiter froze
+the loop for 30s in turn, so the service stayed down until it was restarted.
+
+A sync (`def`) dependency runs in FastAPI's threadpool, so a slow database
+lookup blocks one worker thread and every other request keeps moving.
+"""
+
+import asyncio
+import inspect
+import time
+
+import httpx
+import pytest
+
+from app.database import get_db
+from app.dependencies.api_auth import require_admin, verify_api_key
+from app.main import app
+
+DB_STALL_SECONDS = 1.0
+
+
+class _StallingResult:
+    def scalar_one_or_none(self):
+        return None
+
+
+class _StallingDB:
+    """Stands in for a session whose pool checkout is waiting."""
+
+    def execute(self, *a, **k):
+        time.sleep(DB_STALL_SECONDS)
+        return _StallingResult()
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _stalling_db():
+    yield _StallingDB()
+
+
+async def _health_latency_while_auth_waits(path: str, headers: dict) -> float:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+        # The clock starts before the stalled request is scheduled. A blocking
+        # dependency freezes the loop inside the sleep below, so starting the
+        # clock after it would time a loop that had already recovered.
+        start = time.perf_counter()
+        stalled = asyncio.create_task(client.get(path, headers=headers))
+        await asyncio.sleep(0.05)  # let the stalled request reach the dependency
+        health = await client.get("/health")
+        elapsed = time.perf_counter() - start
+        await stalled
+    assert health.status_code == 200
+    return elapsed
+
+
+@pytest.fixture
+def stalling_db():
+    app.dependency_overrides[get_db] = _stalling_db
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def test_health_answers_while_an_api_key_lookup_waits_on_the_database(stalling_db):
+    elapsed = asyncio.run(
+        _health_latency_while_auth_waits(
+            "/api/companies/me", {"X-API-Key": "fqbo_anything"}
+        )
+    )
+    assert elapsed < DB_STALL_SECONDS / 2, (
+        f"/health took {elapsed:.2f}s while verify_api_key waited on the database: "
+        "the lookup is blocking the event loop"
+    )
+
+
+def test_health_answers_while_an_admin_lookup_waits_on_the_database(stalling_db, monkeypatch):
+    monkeypatch.setattr(
+        "app.dependencies.api_auth.verify_session", lambda _cookie: "someone@example.com"
+    )
+    elapsed = asyncio.run(
+        _health_latency_while_auth_waits(
+            "/admin/api-keys/", {"Cookie": "auth_session=anything"}
+        )
+    )
+    assert elapsed < DB_STALL_SECONDS / 2, (
+        f"/health took {elapsed:.2f}s while require_admin waited on the database: "
+        "the lookup is blocking the event loop"
+    )
+
+
+@pytest.mark.parametrize("dep", [verify_api_key, require_admin])
+def test_database_backed_auth_dependencies_are_sync(dep):
+    # FastAPI runs a plain `def` dependency in its threadpool. An `async def`
+    # one runs on the event loop, where a blocking session call stalls everything.
+    assert not inspect.iscoroutinefunction(dep)
