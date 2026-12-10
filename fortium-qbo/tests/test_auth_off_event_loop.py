@@ -13,6 +13,7 @@ lookup blocks one worker thread and every other request keeps moving.
 
 import asyncio
 import inspect
+import os
 import time
 
 import httpx
@@ -20,7 +21,6 @@ import pytest
 
 from app.database import get_db
 from app.dependencies.api_auth import require_admin, verify_api_key
-from app.main import app
 
 DB_STALL_SECONDS = 1.0
 
@@ -51,7 +51,7 @@ def _stalling_db():
     yield _StallingDB()
 
 
-async def _health_latency_while_auth_waits(path: str, headers: dict) -> float:
+async def _health_latency_while_auth_waits(app, path: str, headers: dict) -> float:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
         # The clock starts before the stalled request is scheduled. A blocking
@@ -68,18 +68,24 @@ async def _health_latency_while_auth_waits(path: str, headers: dict) -> float:
 
 
 @pytest.fixture
-def stalling_db():
+def stalling_app(monkeypatch):
+    # app.main mounts StaticFiles(directory="static") relative to the CWD; chdir
+    # to the package dir so the import works wherever pytest runs from (the
+    # same move as _load_app in test_api_key_company_scoping.py).
+    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from app.main import app
+
     app.dependency_overrides[get_db] = _stalling_db
     try:
-        yield
+        yield app
     finally:
         app.dependency_overrides.pop(get_db, None)
 
 
-def test_health_answers_while_an_api_key_lookup_waits_on_the_database(stalling_db):
+def test_health_answers_while_an_api_key_lookup_waits_on_the_database(stalling_app):
     elapsed = asyncio.run(
         _health_latency_while_auth_waits(
-            "/api/companies/me", {"X-API-Key": "fqbo_anything"}
+            stalling_app, "/api/companies/me", {"X-API-Key": "fqbo_anything"}
         )
     )
     assert elapsed < DB_STALL_SECONDS / 2, (
@@ -88,13 +94,13 @@ def test_health_answers_while_an_api_key_lookup_waits_on_the_database(stalling_d
     )
 
 
-def test_health_answers_while_an_admin_lookup_waits_on_the_database(stalling_db, monkeypatch):
+def test_health_answers_while_an_admin_lookup_waits_on_the_database(stalling_app, monkeypatch):
     monkeypatch.setattr(
         "app.dependencies.api_auth.verify_session", lambda _cookie: "someone@example.com"
     )
     elapsed = asyncio.run(
         _health_latency_while_auth_waits(
-            "/admin/api-keys/", {"Cookie": "auth_session=anything"}
+            stalling_app, "/admin/api-keys/", {"Cookie": "auth_session=anything"}
         )
     )
     assert elapsed < DB_STALL_SECONDS / 2, (
