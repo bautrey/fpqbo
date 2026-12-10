@@ -1,5 +1,6 @@
 """Authentication router for Google OAuth flow."""
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Request
@@ -95,9 +96,13 @@ async def callback(request: Request):
         # Check allowlist (admin_users table)
         db = SessionLocal()
         try:
-            admin_user = db.execute(
-                select(AdminUser).where(AdminUser.email == email)
-            ).scalar_one_or_none()
+            # Blocking session calls run in a thread: on the event loop a pool
+            # wait freezes the whole process (outage 2026-12-10).
+            admin_user = await asyncio.to_thread(
+                lambda: db.execute(
+                    select(AdminUser).where(AdminUser.email == email)
+                ).scalar_one_or_none()
+            )
 
             if not admin_user:
                 logger.warning(f"Allowlist validation failed for {email}: user not in admin_users table")
@@ -108,7 +113,7 @@ async def callback(request: Request):
 
             # Update last_login_at
             admin_user.last_login_at = utcnow()
-            db.commit()
+            await asyncio.to_thread(db.commit)
             logger.info(f"Updated last_login_at for {email}")
 
         finally:

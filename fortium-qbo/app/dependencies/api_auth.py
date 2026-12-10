@@ -106,10 +106,16 @@ def verify_api_key(
             detail="This API key is read-only.",
         )
 
+    # The commit above handed the connection back to the pool. Take one again
+    # here, in the threadpool: FastAPI shares this session with the route's
+    # QBOService for the rest of the request, so the service's synchronous
+    # queries (run on the event loop) reuse this connection instead of waiting
+    # on the pool there.
+    db.connection()
     return api_key
 
 
-async def log_request(
+def log_request(
     request: Request,
     status_code: int,
     db: Session,

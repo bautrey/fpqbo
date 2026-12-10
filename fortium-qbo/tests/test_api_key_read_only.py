@@ -50,6 +50,9 @@ class _FakeDB:
     def commit(self):
         pass
 
+    def connection(self):
+        pass
+
 
 class _FakeRequest:
     def __init__(self, method: str = "GET"):

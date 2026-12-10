@@ -124,3 +124,58 @@ def test_database_backed_auth_dependencies_are_sync(dep):
     # FastAPI runs a plain `def` dependency in its threadpool. An `async def`
     # one runs on the event loop, where a blocking session call stalls everything.
     assert not inspect.iscoroutinefunction(dep)
+
+
+def test_verify_api_key_leaves_the_request_holding_a_connection():
+    # QBOService shares this session and queries it on the event loop. The
+    # connection must already be checked out (here, in the threadpool) so
+    # those queries never wait on the pool from the loop.
+    from types import SimpleNamespace
+
+    calls = []
+    key = SimpleNamespace(company_id=1, can_write=True, last_used_at=None)
+
+    class _DB:
+        def execute(self, *a, **k):
+            calls.append("execute")
+            return SimpleNamespace(scalar_one_or_none=lambda: key)
+
+        def commit(self):
+            calls.append("commit")
+
+        def connection(self):
+            calls.append("connection")
+
+    request = SimpleNamespace(state=SimpleNamespace(), method="GET")
+    verify_api_key(request, x_api_key="fqbo_x", company_id=1, db=_DB())
+    assert calls[-1] == "connection", calls
+    assert calls.index("connection") > calls.index("commit"), calls
+
+
+def _converted_handlers():
+    from app.routers import api_keys, companies, pages, qbo_oauth
+    from app.services.token_refresh_scheduler import TokenRefreshScheduler
+
+    return [
+        api_keys.create_api_key,
+        api_keys.list_api_keys,
+        api_keys.revoke_api_key,
+        api_keys.reactivate_api_key,
+        companies.list_companies,
+        companies.get_my_company,
+        pages.home_page,
+        pages.companies_page,
+        pages.api_keys_page,
+        qbo_oauth.refresh_company_token,
+        TokenRefreshScheduler._refresh_expiring_tokens,
+        TokenRefreshScheduler.refresh_all_now,
+    ]
+
+
+def test_handlers_that_block_on_the_session_are_sync(monkeypatch):
+    # Each of these makes blocking session calls and awaits nothing, so it is a
+    # plain `def`: FastAPI (or the scheduler, via asyncio.to_thread) runs it
+    # in a thread. As `async def` each would run on the event loop.
+    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    still_async = [f.__qualname__ for f in _converted_handlers() if inspect.iscoroutinefunction(f)]
+    assert still_async == []

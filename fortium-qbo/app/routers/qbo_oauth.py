@@ -1,5 +1,6 @@
 """QBO OAuth router for QuickBooks Online connection management."""
 
+import asyncio
 import html
 import logging
 import random
@@ -229,7 +230,7 @@ async def qbo_connect(request: Request, region: str = "US", sandbox: bool = Fals
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         env_label = "sandbox" if sandbox else region
         logger.info(f"QBO OAuth connect initiated by {email} for {env_label}")
     except _NotSignedIn as signed_out:
@@ -307,7 +308,7 @@ async def qbo_callback(
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         logger.info(f"QBO OAuth callback received for {email}")
     except _NotSignedIn as signed_out:
         return signed_out.redirect
@@ -351,7 +352,7 @@ async def qbo_callback(
             logger.error(f"Failed to create auth client for {env_label}")
             return _error_response(f"OAuth not configured for {env_label}")
 
-        auth_client.get_bearer_token(code, realm_id=realmId)
+        await asyncio.to_thread(auth_client.get_bearer_token, code, realm_id=realmId)
 
         access_token = auth_client.access_token
         refresh_token = auth_client.refresh_token
@@ -370,9 +371,9 @@ async def qbo_callback(
         db = SessionLocal()
         try:
             # Check for existing company
-            existing = db.query(QboCompany).filter(
-                QboCompany.realm_id == realmId
-            ).first()
+            existing = await asyncio.to_thread(
+                lambda: db.query(QboCompany).filter(QboCompany.realm_id == realmId).first()
+            )
 
             if existing:
                 # Update existing company
@@ -384,11 +385,11 @@ async def qbo_callback(
                 existing.is_sandbox = is_sandbox
                 if company_name != "Unknown Company":
                     existing.name = company_name
-                db.commit()
+                await asyncio.to_thread(db.commit)
                 logger.info(f"Updated existing QBO company: {existing.code}")
             else:
                 # Create new company with region/environment
-                company_code = _generate_company_code(db, company_name)
+                company_code = await asyncio.to_thread(_generate_company_code, db, company_name)
                 new_company = QboCompany(
                     name=company_name,
                     code=company_code,
@@ -405,7 +406,7 @@ async def qbo_callback(
                 # has exactly one place to happen and that place is tested.
                 apply_token_expiries(new_company, auth_client)
                 db.add(new_company)
-                db.commit()
+                await asyncio.to_thread(db.commit)
                 logger.info(f"Created new QBO company: {company_code}")
 
         except Exception as e:
@@ -441,14 +442,18 @@ async def disconnect_company(request: Request, company_id: int):
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         logger.info(f"Disconnect company {company_id} requested by {email}")
     except _NotSignedIn as signed_out:
         return signed_out.redirect
 
     db = SessionLocal()
     try:
-        company = db.query(QboCompany).filter(QboCompany.id == company_id).first()
+        # Blocking session calls run in a thread: on the event loop a pool
+        # wait freezes the whole process (outage 2026-12-10).
+        company = await asyncio.to_thread(
+            lambda: db.query(QboCompany).filter(QboCompany.id == company_id).first()
+        )
 
         if not company:
             logger.warning(f"Company not found for disconnect: {company_id}")
@@ -486,7 +491,7 @@ async def disconnect_company(request: Request, company_id: int):
         company.refresh_token_expires_at = None
         company.token_status = "disconnected"
 
-        db.commit()
+        await asyncio.to_thread(db.commit)
         logger.info(f"Disconnected QBO company: {company_code}")
 
         return RedirectResponse(
@@ -506,7 +511,7 @@ async def disconnect_company(request: Request, company_id: int):
 
 
 @router.post("/api/qbo/companies/{company_id}/refresh")
-async def refresh_company_token(request: Request, company_id: int):
+def refresh_company_token(request: Request, company_id: int):
     """
     Manually refresh a QBO company's token.
 
@@ -611,13 +616,13 @@ async def refresh_all_tokens(request: Request):
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         logger.info(f"Manual refresh-all initiated by {email}")
     except _NotSignedIn:
         return {"error": "Authentication required"}
 
     from app.services.token_refresh_scheduler import token_scheduler
-    results = await token_scheduler.refresh_all_now()
+    results = await asyncio.to_thread(token_scheduler.refresh_all_now)
 
     return {
         "success": True,

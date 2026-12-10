@@ -37,7 +37,7 @@ async def login_page(request: Request):
 
 
 @router.get("/")
-async def home_page(request: Request):
+def home_page(request: Request):
     """
     Render authenticated home page.
 
@@ -88,7 +88,7 @@ async def home_page(request: Request):
 
 
 @router.get("/admin/companies")
-async def companies_page(request: Request, message: str | None = None):
+def companies_page(request: Request, message: str | None = None):
     """
     Render QBO companies management page.
 
@@ -161,7 +161,7 @@ async def companies_page(request: Request, message: str | None = None):
 
 
 @router.get("/admin/api-keys")
-async def api_keys_page(request: Request, message: str | None = None):
+def api_keys_page(request: Request, message: str | None = None):
     """
     Render API keys management page.
 

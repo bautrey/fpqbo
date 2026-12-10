@@ -48,6 +48,9 @@ class _FakeDB:
     def commit(self):
         pass
 
+    def connection(self):
+        pass
+
 
 def _make_key(company_id: int = 1, can_write: bool = True):
     # can_write defaults True here so this file keeps testing what it is about —
