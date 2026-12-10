@@ -109,6 +109,16 @@ def test_health_answers_while_an_admin_lookup_waits_on_the_database(stalling_app
     )
 
 
+def test_postgres_pool_holds_a_burst_of_concurrent_requests(monkeypatch):
+    # 3 + 2 was sized for Supabase's external pooler; on Render Postgres a
+    # burst of 6 concurrent reads used it up (2026-12-10).
+    from app import database
+
+    monkeypatch.setattr(database.settings, "database_url", "postgresql://u:p@h/db")
+    kwargs = database._get_engine_kwargs()
+    assert kwargs["pool_size"] + kwargs["max_overflow"] >= 15
+
+
 @pytest.mark.parametrize("dep", [verify_api_key, require_admin])
 def test_database_backed_auth_dependencies_are_sync(dep):
     # FastAPI runs a plain `def` dependency in its threadpool. An `async def`

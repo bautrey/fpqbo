@@ -57,12 +57,15 @@ def _get_engine_kwargs() -> dict:
     """Get database engine kwargs based on database URL."""
     if settings.database_url.startswith("sqlite"):
         return {"connect_args": {"check_same_thread": False}}
-    # For Supabase Transaction pooler: use minimal local pooling
-    # since Supabase handles connection pooling on their side
+    # Render Postgres (since 2026-05-22) has no external pooler; the old 3 + 2
+    # was sized for Supabase's. Every in-flight request holds one connection,
+    # so 5 let one caller's burst of concurrent reads exhaust the pool and take
+    # the service down on 2026-12-10. The shared cluster allows ~100
+    # connections with ~58 in use; 15 here (30 during a deploy overlap) fits.
     return {
         "pool_pre_ping": True,  # Check connections before use
-        "pool_size": 3,  # Small local pool
-        "max_overflow": 2,  # Allow some overflow
+        "pool_size": 10,
+        "max_overflow": 5,
         "pool_recycle": 300,  # Recycle connections every 5 min
         "pool_timeout": 30,  # Wait up to 30s for connection
     }
