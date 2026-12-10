@@ -153,7 +153,7 @@ def test_verify_api_key_leaves_the_request_holding_a_connection():
 
 
 def _converted_handlers():
-    from app.routers import api_keys, companies, pages, qbo_oauth
+    from app.routers import api_keys, pages, qbo_oauth
     from app.services.token_refresh_scheduler import TokenRefreshScheduler
 
     return [
@@ -161,8 +161,6 @@ def _converted_handlers():
         api_keys.list_api_keys,
         api_keys.revoke_api_key,
         api_keys.reactivate_api_key,
-        companies.list_companies,
-        companies.get_my_company,
         pages.home_page,
         pages.companies_page,
         pages.api_keys_page,
@@ -179,3 +177,61 @@ def test_handlers_that_block_on_the_session_are_sync(monkeypatch):
     monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     still_async = [f.__qualname__ for f in _converted_handlers() if inspect.iscoroutinefunction(f)]
     assert still_async == []
+
+
+def test_every_api_key_route_is_async(monkeypatch):
+    # verify_api_key leaves a pool connection checked out. A sync route body
+    # would then need a second worker thread while holding it, and a burst of
+    # auth calls waiting on the pool can occupy every worker: the holders
+    # could never finish. Async route bodies reuse the connection on the loop.
+    from fastapi.routing import iter_route_contexts
+
+    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from app.main import app
+
+    def uses_key(dependant):
+        if dependant is None:
+            return False
+        if getattr(dependant, "call", None) is verify_api_key:
+            return True
+        return any(uses_key(d) for d in getattr(dependant, "dependencies", []))
+
+    key_routes = [
+        r for r in iter_route_contexts(app.routes) if uses_key(getattr(r, "dependant", None))
+    ]
+    assert len(key_routes) >= 30, f"only {len(key_routes)} API-key routes found; check the iteration"
+    sync = [r.path for r in key_routes if not inspect.iscoroutinefunction(r.endpoint)]
+    assert sync == []
+
+
+def test_request_sessions_do_not_reload_rows_after_commit():
+    # A reload after commit checks a connection out of the pool, and async
+    # routes use this session on the event loop.
+    from app.database import get_db as real_get_db
+
+    gen = real_get_db()
+    db = next(gen)
+    try:
+        assert db.expire_on_commit is False
+    finally:
+        gen.close()
+
+
+def test_qbo_callback_reads_the_company_code_before_committing():
+    import ast
+    import pathlib
+
+    src = pathlib.Path(__file__).resolve().parents[1] / "app" / "routers" / "qbo_oauth.py"
+    tree = ast.parse(src.read_text())
+    callback = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "qbo_callback"
+    )
+    lines = ast.get_source_segment(src.read_text(), callback).splitlines()
+    commit_lines = [i for i, line in enumerate(lines) if "to_thread(db.commit)" in line]
+    reads_after = [
+        lines[i]
+        for c in commit_lines
+        for i in range(c + 1, min(c + 4, len(lines)))
+        if "existing." in lines[i]
+    ]
+    assert reads_after == [], reads_after

@@ -385,8 +385,11 @@ async def qbo_callback(
                 existing.is_sandbox = is_sandbox
                 if company_name != "Unknown Company":
                     existing.name = company_name
+                # Read before the commit: the commit expires `existing`, and a
+                # read after it would reload the row on the event loop.
+                existing_code = existing.code
                 await asyncio.to_thread(db.commit)
-                logger.info(f"Updated existing QBO company: {existing.code}")
+                logger.info(f"Updated existing QBO company: {existing_code}")
             else:
                 # Create new company with region/environment
                 company_code = await asyncio.to_thread(_generate_company_code, db, company_name)

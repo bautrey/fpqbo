@@ -110,7 +110,10 @@ def verify_api_key(
     # here, in the threadpool: FastAPI shares this session with the route's
     # QBOService for the rest of the request, so the service's synchronous
     # queries (run on the event loop) reuse this connection instead of waiting
-    # on the pool there.
+    # on the pool there. Routes behind this dependency stay `async def`: a sync
+    # route would need a second worker thread while holding the connection,
+    # and a burst of auth calls waiting on the pool can occupy every worker
+    # (tests/test_auth_off_event_loop.py).
     db.connection()
     return api_key
 

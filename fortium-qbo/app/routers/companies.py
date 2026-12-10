@@ -16,7 +16,7 @@ router = APIRouter(
 
 
 @router.get("/")
-def list_companies(
+async def list_companies(
     api_key: RequireApiKey,
     db: Session = Depends(get_db),
 ):
@@ -47,7 +47,7 @@ def list_companies(
 
 
 @router.get("/me")
-def get_my_company(
+async def get_my_company(
     api_key: RequireApiKey,
     db: Session = Depends(get_db),
 ):

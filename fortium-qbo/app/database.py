@@ -171,8 +171,16 @@ def _add_column_if_missing(
 
 
 def get_db() -> Generator[Session, None, None]:
-    """Dependency that provides a database session."""
-    db = SessionLocal()
+    """Dependency that provides a database session.
+
+    expire_on_commit=False: async routes use this session on the event loop.
+    With expiry, reading any attribute after a commit (verify_api_key's
+    last_used_at commit, an in-request token refresh) reloads the row there,
+    checking a connection out of the pool on the loop. When the pool is
+    exhausted that freezes the whole process (outage 2026-12-10). Every column
+    default here is set in Python at flush, so nothing needs a reload.
+    """
+    db = SessionLocal(expire_on_commit=False)
     try:
         yield db
     except Exception:
