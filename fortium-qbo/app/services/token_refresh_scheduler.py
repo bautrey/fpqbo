@@ -118,7 +118,12 @@ class TokenRefreshScheduler:
             qbo_service = QBOService(db)
             for company in companies:
                 try:
-                    await asyncio.to_thread(db.connection)
+                    # Re-read the row in the thread (which also checks out the
+                    # connection): a request may have refreshed this company
+                    # while this job waited, rotating the refresh token. The
+                    # refresh below then runs with no await, so nothing on the
+                    # event loop can interleave with it.
+                    await asyncio.to_thread(db.refresh, company)
                     qbo_service._refresh_token(company)
                     logger.info(f"Proactively refreshed token for {company.code}")
                 except Exception as e:
@@ -146,7 +151,7 @@ class TokenRefreshScheduler:
             qbo_service = QBOService(db)
             for company in companies:
                 try:
-                    await asyncio.to_thread(db.connection)
+                    await asyncio.to_thread(db.refresh, company)  # see above
                     qbo_service._refresh_token(company)
                     results["refreshed"].append(company.code)
                     logger.info(f"Manually refreshed token for {company.code}")

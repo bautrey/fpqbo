@@ -232,6 +232,12 @@ def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
             events.append(("connection", "loop" if on_loop else "thread"))
             self.pinned = not on_loop
 
+        def refresh(self, obj):
+            # A reload checks a connection out, like connection().
+            on_loop = threading.current_thread() is loop_thread
+            events.append(("reload", "loop" if on_loop else "thread"))
+            self.pinned = not on_loop
+
         def query(self, *a):
             events.append(("query", self.pinned))
             return _Query()
@@ -256,3 +262,49 @@ def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
     assert ("connection", "loop") not in events, events
     uses = [e for e in events if e[0] in ("query", "refresh")]
     assert uses and all(pinned for _, pinned in uses), events
+    # Each refresh works from a row re-read just before it, in a thread: a
+    # request may have rotated the refresh token while the job was waiting.
+    for i, e in enumerate(events):
+        if e[0] == "refresh":
+            assert events[i - 1] == ("reload", "thread"), events
+
+
+def test_a_failed_intuit_refresh_does_not_roll_back_a_clean_session(monkeypatch):
+    # The rollback hands the connection back to the pool; the refresh_failed
+    # write after it would then wait on the pool from the event loop.
+    from types import SimpleNamespace
+
+    from app.services import qbo_service as mod
+
+    class _Auth:
+        def __init__(self, **kw):
+            pass
+
+        def refresh(self):
+            raise RuntimeError("intuit 503")
+
+    calls = []
+    monkeypatch.setattr(mod, "AuthClient", _Auth)
+    monkeypatch.setattr(
+        mod,
+        "settings",
+        SimpleNamespace(
+            get_qbo_credentials=lambda region, is_sandbox=False: ("id", "secret"),
+            qbo_callback_url="https://example.invalid/callback",
+        ),
+    )
+    svc = mod.QBOService.__new__(mod.QBOService)
+    svc.db = SimpleNamespace(
+        dirty=(), new=(),
+        rollback=lambda: calls.append("rollback"),
+        commit=lambda: calls.append("commit"),
+    )
+    company = SimpleNamespace(
+        code="SBX-1", region="US", is_sandbox=False,
+        access_token="a", refresh_token="r", token_status="active",
+    )
+    with pytest.raises(mod.QboUnavailable) as caught:
+        svc._refresh_token(company)
+    assert calls == ["commit"], calls
+    assert company.token_status == "refresh_failed"
+    assert "SBX-1" in str(caught.value)
