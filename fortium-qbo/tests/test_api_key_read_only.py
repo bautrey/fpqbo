@@ -16,7 +16,6 @@ below keeps that true rather than leaving it as a claim in a commit message.
 """
 
 import ast
-import asyncio
 import pathlib
 from types import SimpleNamespace
 
@@ -51,6 +50,9 @@ class _FakeDB:
     def commit(self):
         pass
 
+    def connection(self):
+        pass
+
 
 class _FakeRequest:
     def __init__(self, method: str = "GET"):
@@ -68,8 +70,9 @@ def _make_key(*, can_write: bool, company_id: int = 1):
     )
 
 
-def _run(coro):
-    return asyncio.run(coro)
+def _run(result):
+    # verify_api_key is sync now (tests/test_auth_off_event_loop.py).
+    return result
 
 
 def _verify(method: str, *, can_write: bool, company_id: int | None = 1):
