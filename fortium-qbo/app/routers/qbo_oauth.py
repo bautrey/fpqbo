@@ -1,5 +1,6 @@
 """QBO OAuth router for QuickBooks Online connection management."""
 
+import asyncio
 import html
 import logging
 import random
@@ -17,6 +18,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models import AdminUser
 from app.models.qbo_company import QboCompany
+from app.services.refresh_lock import refresh_lock
 from app.services.session_service import verify_session
 from app.utils.token_status import apply_token_expiries
 from app.utils.clock import utcnow
@@ -229,7 +231,7 @@ async def qbo_connect(request: Request, region: str = "US", sandbox: bool = Fals
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         env_label = "sandbox" if sandbox else region
         logger.info(f"QBO OAuth connect initiated by {email} for {env_label}")
     except _NotSignedIn as signed_out:
@@ -307,7 +309,7 @@ async def qbo_callback(
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         logger.info(f"QBO OAuth callback received for {email}")
     except _NotSignedIn as signed_out:
         return signed_out.redirect
@@ -351,7 +353,7 @@ async def qbo_callback(
             logger.error(f"Failed to create auth client for {env_label}")
             return _error_response(f"OAuth not configured for {env_label}")
 
-        auth_client.get_bearer_token(code, realm_id=realmId)
+        await asyncio.to_thread(auth_client.get_bearer_token, code, realm_id=realmId)
 
         access_token = auth_client.access_token
         refresh_token = auth_client.refresh_token
@@ -370,9 +372,9 @@ async def qbo_callback(
         db = SessionLocal()
         try:
             # Check for existing company
-            existing = db.query(QboCompany).filter(
-                QboCompany.realm_id == realmId
-            ).first()
+            existing = await asyncio.to_thread(
+                lambda: db.query(QboCompany).filter(QboCompany.realm_id == realmId).first()
+            )
 
             if existing:
                 # Update existing company
@@ -384,11 +386,14 @@ async def qbo_callback(
                 existing.is_sandbox = is_sandbox
                 if company_name != "Unknown Company":
                     existing.name = company_name
-                db.commit()
-                logger.info(f"Updated existing QBO company: {existing.code}")
+                # Read before the commit: the commit expires `existing`, and a
+                # read after it would reload the row on the event loop.
+                existing_code = existing.code
+                await asyncio.to_thread(db.commit)
+                logger.info(f"Updated existing QBO company: {existing_code}")
             else:
                 # Create new company with region/environment
-                company_code = _generate_company_code(db, company_name)
+                company_code = await asyncio.to_thread(_generate_company_code, db, company_name)
                 new_company = QboCompany(
                     name=company_name,
                     code=company_code,
@@ -405,7 +410,7 @@ async def qbo_callback(
                 # has exactly one place to happen and that place is tested.
                 apply_token_expiries(new_company, auth_client)
                 db.add(new_company)
-                db.commit()
+                await asyncio.to_thread(db.commit)
                 logger.info(f"Created new QBO company: {company_code}")
 
         except Exception as e:
@@ -441,14 +446,18 @@ async def disconnect_company(request: Request, company_id: int):
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         logger.info(f"Disconnect company {company_id} requested by {email}")
     except _NotSignedIn as signed_out:
         return signed_out.redirect
 
     db = SessionLocal()
     try:
-        company = db.query(QboCompany).filter(QboCompany.id == company_id).first()
+        # Blocking session calls run in a thread: on the event loop a pool
+        # wait freezes the whole process (outage 2026-12-10).
+        company = await asyncio.to_thread(
+            lambda: db.query(QboCompany).filter(QboCompany.id == company_id).first()
+        )
 
         if not company:
             logger.warning(f"Company not found for disconnect: {company_id}")
@@ -486,7 +495,7 @@ async def disconnect_company(request: Request, company_id: int):
         company.refresh_token_expires_at = None
         company.token_status = "disconnected"
 
-        db.commit()
+        await asyncio.to_thread(db.commit)
         logger.info(f"Disconnected QBO company: {company_code}")
 
         return RedirectResponse(
@@ -506,7 +515,7 @@ async def disconnect_company(request: Request, company_id: int):
 
 
 @router.post("/api/qbo/companies/{company_id}/refresh")
-async def refresh_company_token(request: Request, company_id: int):
+def refresh_company_token(request: Request, company_id: int):
     """
     Manually refresh a QBO company's token.
 
@@ -541,50 +550,55 @@ async def refresh_company_token(request: Request, company_id: int):
                 "reconnect_required": True,
             }
 
-        try:
-            # Refresh token using Intuit AuthClient with region/environment-specific credentials
-            auth_client = _get_intuit_auth_client(
-                region=company.region,
-                access_token=company.access_token,
-                refresh_token=company.refresh_token,
-                is_sandbox=company.is_sandbox,
-            )
-            if not auth_client:
+        # The per-company refresh lock (app/services/refresh_lock.py): the scheduler refreshes in a
+        # worker thread, and Intuit rotates the refresh token, so an overlap
+        # would leave one side holding a spent token. Re-read after waiting.
+        with refresh_lock(company.id):
+            db.refresh(company)
+            try:
+                # Refresh token using Intuit AuthClient with region/environment-specific credentials
+                auth_client = _get_intuit_auth_client(
+                    region=company.region,
+                    access_token=company.access_token,
+                    refresh_token=company.refresh_token,
+                    is_sandbox=company.is_sandbox,
+                )
+                if not auth_client:
+                    return {
+                        "success": False,
+                        "message": f"OAuth not configured for region {company.region}",
+                        "reconnect_required": True,
+                    }
+                auth_client.refresh()
+
+                # Update company record
+                company.access_token = auth_client.access_token
+                company.refresh_token = auth_client.refresh_token
+                apply_token_expiries(company, auth_client)
+                company.token_status = "active"
+                company.last_refreshed_at = utcnow()
+
+                db.commit()
+                logger.info(f"Manually refreshed token for company {company.code}")
+
+                return {
+                    "success": True,
+                    "message": "Token refreshed successfully",
+                    "expires_at": company.token_expires_at.isoformat(),
+                }
+
+            except Exception as e:
+                logger.error(f"Token refresh failed for {company.code}: {e}", exc_info=True)
+
+                # Mark as expired if refresh fails
+                company.token_status = "expired"
+                db.commit()
+
                 return {
                     "success": False,
-                    "message": f"OAuth not configured for region {company.region}",
+                    "message": "Refresh token expired. Please reconnect QuickBooks.",
                     "reconnect_required": True,
                 }
-            auth_client.refresh()
-
-            # Update company record
-            company.access_token = auth_client.access_token
-            company.refresh_token = auth_client.refresh_token
-            apply_token_expiries(company, auth_client)
-            company.token_status = "active"
-            company.last_refreshed_at = utcnow()
-
-            db.commit()
-            logger.info(f"Manually refreshed token for company {company.code}")
-
-            return {
-                "success": True,
-                "message": "Token refreshed successfully",
-                "expires_at": company.token_expires_at.isoformat(),
-            }
-
-        except Exception as e:
-            logger.error(f"Token refresh failed for {company.code}: {e}", exc_info=True)
-
-            # Mark as expired if refresh fails
-            company.token_status = "expired"
-            db.commit()
-
-            return {
-                "success": False,
-                "message": "Refresh token expired. Please reconnect QuickBooks.",
-                "reconnect_required": True,
-            }
 
     except Exception as e:
         logger.error(f"Error refreshing company token: {e}", exc_info=True)
@@ -611,13 +625,13 @@ async def refresh_all_tokens(request: Request):
     """
     # Verify authentication
     try:
-        email = _require_auth(request)
+        email = await asyncio.to_thread(_require_auth, request)
         logger.info(f"Manual refresh-all initiated by {email}")
     except _NotSignedIn:
         return {"error": "Authentication required"}
 
     from app.services.token_refresh_scheduler import token_scheduler
-    results = await token_scheduler.refresh_all_now()
+    results = await asyncio.to_thread(token_scheduler.refresh_all_now)
 
     return {
         "success": True,

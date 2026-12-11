@@ -55,7 +55,7 @@ class ApiKeyInfo(BaseModel):
 
 
 @router.post("/", response_model=CreateApiKeyResponse)
-async def create_api_key(
+def create_api_key(
     request: CreateApiKeyRequest,
     admin: RequireAdmin,
     db: Session = Depends(get_db),
@@ -103,7 +103,7 @@ async def create_api_key(
 
 
 @router.get("/", response_model=list[ApiKeyInfo])
-async def list_api_keys(
+def list_api_keys(
     admin: RequireAdmin,
     company_id: int | None = Query(None, description="Filter by company ID"),
     db: Session = Depends(get_db),
@@ -140,7 +140,7 @@ async def list_api_keys(
 
 
 @router.delete("/{key_id}")
-async def revoke_api_key(
+def revoke_api_key(
     key_id: int,
     admin: RequireAdmin,
     db: Session = Depends(get_db),
@@ -173,7 +173,7 @@ async def revoke_api_key(
 
 
 @router.post("/{key_id}/reactivate")
-async def reactivate_api_key(
+def reactivate_api_key(
     key_id: int,
     admin: RequireAdmin,
     db: Session = Depends(get_db),

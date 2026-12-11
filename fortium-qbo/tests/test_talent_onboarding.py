@@ -523,6 +523,9 @@ def test_a_read_only_key_is_refused_by_the_existing_write_gate(path, method, tar
         def commit(self):
             pass
 
+        def connection(self):
+            pass
+
     app = FastAPI()
     app.include_router(vendors.router, prefix="/api")
     app.include_router(accounts.router, prefix="/api")

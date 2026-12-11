@@ -64,14 +64,14 @@ class TokenRefreshScheduler:
 
         while self._running:
             try:
-                await self._refresh_expiring_tokens()
+                await asyncio.to_thread(self._refresh_expiring_tokens)
             except Exception as e:
                 logger.error(f"Error in token refresh loop: {e}")
 
             # Wait for next check interval
             await asyncio.sleep(CHECK_INTERVAL_SECONDS)
 
-    async def _refresh_expiring_tokens(self):
+    def _refresh_expiring_tokens(self):
         """Refresh all tokens that are expiring soon."""
         db = SessionLocal()
         try:
@@ -121,7 +121,7 @@ class TokenRefreshScheduler:
         finally:
             db.close()
 
-    async def refresh_all_now(self) -> dict:
+    def refresh_all_now(self) -> dict:
         """Manually refresh all active tokens immediately.
 
         Returns:

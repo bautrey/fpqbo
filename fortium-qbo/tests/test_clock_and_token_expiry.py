@@ -253,7 +253,7 @@ def test_the_scheduler_selects_the_same_companies_either_column_type(monkeypatch
     )
 
     sched = mod.TokenRefreshScheduler.__new__(mod.TokenRefreshScheduler)
-    asyncio.run(sched._refresh_expiring_tokens())
+    sched._refresh_expiring_tokens()
 
     assert "DUE" in refreshed, (
         "the company inside the refresh window was not selected"
@@ -455,6 +455,11 @@ class _Db:
     def commit(self):
         self.commits += 1
 
+    dirty = new = ()
+
+    def refresh(self, obj):
+        pass
+
     def rollback(self):
         pass
 
@@ -463,6 +468,7 @@ def _refreshable_company():
     from types import SimpleNamespace
 
     return SimpleNamespace(
+        id=1,
         code="FOR-138",
         region="US",
         is_sandbox=False,
