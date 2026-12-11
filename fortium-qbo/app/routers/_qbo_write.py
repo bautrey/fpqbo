@@ -122,7 +122,7 @@ async def run_qbo_write(
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,50}")
 
 
-def request_id_header(
+async def request_id_header(
     request_id: str | None = Header(
         None,
         alias="Request-Id",
