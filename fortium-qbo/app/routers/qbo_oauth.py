@@ -18,6 +18,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models import AdminUser
 from app.models.qbo_company import QboCompany
+from app.services.refresh_lock import refresh_lock
 from app.services.session_service import verify_session
 from app.utils.token_status import apply_token_expiries
 from app.utils.clock import utcnow
@@ -549,50 +550,55 @@ def refresh_company_token(request: Request, company_id: int):
                 "reconnect_required": True,
             }
 
-        try:
-            # Refresh token using Intuit AuthClient with region/environment-specific credentials
-            auth_client = _get_intuit_auth_client(
-                region=company.region,
-                access_token=company.access_token,
-                refresh_token=company.refresh_token,
-                is_sandbox=company.is_sandbox,
-            )
-            if not auth_client:
+        # The per-company refresh lock (app/services/refresh_lock.py): the scheduler refreshes in a
+        # worker thread, and Intuit rotates the refresh token, so an overlap
+        # would leave one side holding a spent token. Re-read after waiting.
+        with refresh_lock(company.id):
+            db.refresh(company)
+            try:
+                # Refresh token using Intuit AuthClient with region/environment-specific credentials
+                auth_client = _get_intuit_auth_client(
+                    region=company.region,
+                    access_token=company.access_token,
+                    refresh_token=company.refresh_token,
+                    is_sandbox=company.is_sandbox,
+                )
+                if not auth_client:
+                    return {
+                        "success": False,
+                        "message": f"OAuth not configured for region {company.region}",
+                        "reconnect_required": True,
+                    }
+                auth_client.refresh()
+
+                # Update company record
+                company.access_token = auth_client.access_token
+                company.refresh_token = auth_client.refresh_token
+                apply_token_expiries(company, auth_client)
+                company.token_status = "active"
+                company.last_refreshed_at = utcnow()
+
+                db.commit()
+                logger.info(f"Manually refreshed token for company {company.code}")
+
+                return {
+                    "success": True,
+                    "message": "Token refreshed successfully",
+                    "expires_at": company.token_expires_at.isoformat(),
+                }
+
+            except Exception as e:
+                logger.error(f"Token refresh failed for {company.code}: {e}", exc_info=True)
+
+                # Mark as expired if refresh fails
+                company.token_status = "expired"
+                db.commit()
+
                 return {
                     "success": False,
-                    "message": f"OAuth not configured for region {company.region}",
+                    "message": "Refresh token expired. Please reconnect QuickBooks.",
                     "reconnect_required": True,
                 }
-            auth_client.refresh()
-
-            # Update company record
-            company.access_token = auth_client.access_token
-            company.refresh_token = auth_client.refresh_token
-            apply_token_expiries(company, auth_client)
-            company.token_status = "active"
-            company.last_refreshed_at = utcnow()
-
-            db.commit()
-            logger.info(f"Manually refreshed token for company {company.code}")
-
-            return {
-                "success": True,
-                "message": "Token refreshed successfully",
-                "expires_at": company.token_expires_at.isoformat(),
-            }
-
-        except Exception as e:
-            logger.error(f"Token refresh failed for {company.code}: {e}", exc_info=True)
-
-            # Mark as expired if refresh fails
-            company.token_status = "expired"
-            db.commit()
-
-            return {
-                "success": False,
-                "message": "Refresh token expired. Please reconnect QuickBooks.",
-                "reconnect_required": True,
-            }
 
     except Exception as e:
         logger.error(f"Error refreshing company token: {e}", exc_info=True)

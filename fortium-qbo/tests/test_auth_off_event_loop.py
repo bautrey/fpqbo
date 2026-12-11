@@ -381,3 +381,58 @@ def test_a_failed_intuit_refresh_neither_rolls_back_nor_rereads_the_company(monk
     assert db.rollbacks == 0
     assert "SBX-1" in str(caught.value)
     assert company.token_status == "refresh_failed"
+
+
+def test_manual_admin_refresh_waits_for_the_company_refresh_lock(monkeypatch):
+    import threading
+    import time
+
+    from app.routers import qbo_oauth
+    from app.services.refresh_lock import refresh_lock
+
+    company = _company("r0")
+    refreshed_at = []
+
+    class _Auth:
+        access_token = "A"
+        refresh_token = "r1"
+
+        def refresh(self):
+            refreshed_at.append(time.monotonic())
+
+    class _DB:
+        def query(self, *a):
+            return self
+
+        def filter(self, *a):
+            return self
+
+        def first(self):
+            return company
+
+        def refresh(self, obj):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(qbo_oauth, "_require_auth", lambda request: "a@b")
+    monkeypatch.setattr(qbo_oauth, "SessionLocal", _DB)
+    monkeypatch.setattr(qbo_oauth, "_get_intuit_auth_client", lambda **kw: _Auth())
+    monkeypatch.setattr(qbo_oauth, "apply_token_expiries", lambda c, a: setattr(c, "token_expires_at", __import__("datetime").datetime(2030, 1, 1)))
+
+    lock = refresh_lock(company.id)
+    lock.acquire()
+    t = threading.Thread(target=qbo_oauth.refresh_company_token, args=(None, company.id))
+    t.start()
+    time.sleep(0.2)
+    released_at = time.monotonic()
+    lock.release()
+    t.join()
+    assert refreshed_at and refreshed_at[0] >= released_at

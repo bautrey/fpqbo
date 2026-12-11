@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import threading
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -78,6 +77,7 @@ from app.utils.qbo_query import (
     string_equals,
     timestamp_bound,
 )
+from app.services.refresh_lock import refresh_lock
 from app.utils.token_status import apply_token_expiries
 from app.utils.clock import as_utc, utcnow
 
@@ -170,19 +170,6 @@ def _changed_since_clause(changed_since: datetime | None) -> str | None:
     if changed_since is None:
         return None
     return timestamp_bound("MetaData.LastUpdatedTime", ">=", changed_since)
-
-
-# One refresh per company at a time. The scheduler runs in a worker thread and
-# a request can refresh on the event loop; Intuit rotates the refresh token, so
-# two overlapping refreshes leave the loser holding a spent token, and its
-# failure path would mark a healthy company refresh_failed.
-_REFRESH_LOCKS: dict[int, threading.Lock] = {}
-_REFRESH_LOCKS_GUARD = threading.Lock()
-
-
-def _refresh_lock(company_id: int) -> threading.Lock:
-    with _REFRESH_LOCKS_GUARD:
-        return _REFRESH_LOCKS.setdefault(company_id, threading.Lock())
 
 
 # token_status values meaning "do not even try this company" — a human has
@@ -442,7 +429,7 @@ class QBOService:
         that result instead of spending the old token.
         """
         seen = company.refresh_token
-        with _refresh_lock(company.id):
+        with refresh_lock(company.id):
             self.db.refresh(company)
             if company.refresh_token != seen:
                 logger.info("Company %s: another caller already refreshed it", company.code)
