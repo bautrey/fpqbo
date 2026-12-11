@@ -38,15 +38,25 @@ WATERMARK_OVERLAP = timedelta(seconds=120)
 # How far back QuickBooks' change feed reaches. Measured on sandbox 5 on
 # 2026-12-11: a `since` 31 or 35 days back got a 200 with exactly the rows of
 # a 30-day request, so QuickBooks clips the window instead of refusing it, and
-# a caller would never learn it had missed days 31 and older.
-CDC_LOOKBACK = timedelta(days=30)
+# a caller would never learn it had missed days 31 and older. The hour
+# off the edge covers the time between this check and QuickBooks reading the
+# request, plus clock skew: a `since` right at 30 days would already be past
+# the edge when QuickBooks evaluates it and come back clipped.
+CDC_LOOKBACK = timedelta(days=30) - timedelta(minutes=60)
+
+REBUILD_ADVICE = (
+    "Rebuild instead: note the time, re-read every list endpoint in full and "
+    "REPLACE the mirror (a record missing from the full read was deleted; "
+    "upserting would keep it), then resume with `since` set to the noted "
+    "time, so edits made during the re-read come back."
+)
 
 SINCE_DESCRIPTION = (
     "Return records QuickBooks changed or deleted at or after this instant. "
     "ISO 8601 with an explicit offset, e.g. 2026-09-18T14:32:07Z; a value "
-    "without one is a 422. More than 30 days ago is a 422: QuickBooks keeps "
-    "30 days of changes, so re-read the list endpoints in full instead. "
-    "Pass the previous response's X-Changes-Watermark."
+    "without one is a 422. Within an hour of 30 days ago or older is a 422: "
+    "QuickBooks keeps 30 days of changes. " + REBUILD_ADVICE + " "
+    "Otherwise pass the previous response's X-Changes-Watermark."
 )
 
 ENTITIES_DESCRIPTION = (
@@ -133,10 +143,9 @@ async def list_changes(
                     "type": "since_out_of_window",
                     "loc": ("query", "since"),
                     "msg": (
-                        "more than 30 days ago. QuickBooks keeps 30 days of "
+                        "at or near 30 days ago. QuickBooks keeps 30 days of "
                         "changes and would answer with only those, silently "
-                        "dropping the rest. Re-read the list endpoints in full, "
-                        "then call again with a recent `since`."
+                        "dropping the rest. " + REBUILD_ADVICE
                     ),
                     "input": since,
                 }

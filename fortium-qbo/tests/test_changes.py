@@ -327,16 +327,28 @@ def _clock_near_t(monkeypatch):
     monkeypatch.setattr(changes, "utcnow", lambda: T + timedelta(days=1))
 
 
-@pytest.mark.parametrize("days, status", [(29, 200), (30, 200), (31, 422), (35, 422)])
+@pytest.mark.parametrize(
+    "age, status",
+    [
+        (timedelta(days=29), 200),
+        (timedelta(days=30) - timedelta(hours=1, minutes=1), 200),
+        # At the edge QuickBooks reads the request a moment later, by which
+        # time the `since` is past 30 days and would come back clipped.
+        (timedelta(days=30) - timedelta(minutes=30), 422),
+        (timedelta(days=30), 422),
+        (timedelta(days=31), 422),
+        (timedelta(days=35), 422),
+    ],
+)
 def test_since_beyond_the_30_day_window_is_422_and_reaches_no_service(
-    monkeypatch, days, status
+    monkeypatch, age, status
 ):
     # Measured 2026-12-11 on sandbox 5: QuickBooks answers 31 and 35 days with
     # the same rows as 30, silently clipping the window.
     now = datetime(2026, 12, 11, 13, 45, tzinfo=timezone.utc)
     monkeypatch.setattr(changes, "utcnow", lambda: now)
     service = _ChangesService()
-    since = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    since = (now - age).strftime("%Y-%m-%dT%H:%M:%SZ")
     res = _app(service).get("/api/changes", params={"company_id": 1, "since": since})
 
     assert res.status_code == status, res.text
@@ -344,6 +356,8 @@ def test_since_beyond_the_30_day_window_is_422_and_reaches_no_service(
         (err,) = res.json()["detail"]
         assert err["loc"] == ["query", "since"]
         assert "30 days" in err["msg"]
+        # The rebuild advice: replace (not upsert) and resume from before the read.
+        assert "REPLACE" in err["msg"] and "noted time" in err["msg"]
         assert service.calls == []
     else:
         assert len(service.calls) == 1
