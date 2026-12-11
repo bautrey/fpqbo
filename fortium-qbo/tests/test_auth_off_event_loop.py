@@ -325,6 +325,40 @@ def test_scheduler_skips_a_company_disconnected_while_it_waited(monkeypatch, job
     assert refreshed == []
 
 
+def test_a_second_company_lookup_after_a_commit_runs_no_sql(tmp_path):
+    # Many service methods reach _get_company again after _get_client, whose
+    # in-request token refresh commits and hands the connection back. A query
+    # at that point checks a connection out on the event loop; under pool
+    # contention that froze the process on 2026-12-10.
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.qbo_company import QboCompany
+    from app.services.qbo_service import QBOService
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'c.db'}")
+    QboCompany.__table__.create(engine)
+    db = sessionmaker(bind=engine, expire_on_commit=False)()
+    try:
+        db.add(QboCompany(name="Sandbox", code="SBX-1", realm_id="1", region="US"))
+        db.commit()
+        svc = QBOService.__new__(QBOService)
+        svc.db = db
+        svc._clients = {}
+        # Held, as the calling service method holds it: the session's identity
+        # map is weak, so an unreferenced row would simply be read again.
+        company = svc._get_company(1)
+        db.commit()  # what a token refresh does mid-request
+
+        statements = []
+        event.listen(engine, "before_cursor_execute", lambda *a: statements.append(a[2]))
+        assert svc._get_company(company.id) is company
+        assert statements == [], statements
+    finally:
+        db.close()
+        engine.dispose()
+
+
 def test_a_failed_token_save_rolls_back_before_recording_the_failure(monkeypatch):
     # A failed flush leaves the session needing a rollback with nothing dirty;
     # without it the refresh_failed commit raises PendingRollbackError.

@@ -349,7 +349,12 @@ class QBOService:
         409 says one company needs reconnecting at /admin/companies and the
         other three are fine.
         """
-        company = self.db.query(QboCompany).filter(QboCompany.id == company_id).first()
+        # `get`, not a query: once the request has loaded the row it comes from
+        # the session with no SQL. Many methods reach here again after
+        # `_get_client`, and an in-request token refresh commits, handing the
+        # connection back; a query then would check one out on the event loop
+        # and, under pool contention, freeze it (2026-12-10 outage).
+        company = self.db.get(QboCompany, company_id)
         if not company:
             raise QboNotFound(f"QBO company not found: {company_id}")
         if company.token_status in RECONNECT_REQUIRED_STATUSES:
