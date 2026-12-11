@@ -44,16 +44,11 @@ WATERMARK_OVERLAP = timedelta(seconds=120)
 # the edge when QuickBooks evaluates it and come back clipped.
 CDC_LOOKBACK = timedelta(days=30) - timedelta(minutes=60)
 
+# Kept to the fact: a correct rebuild has several edge cases and is
+# being written up and tested on its own (#110).
 REBUILD_ADVICE = (
-    "Rebuild instead: note the time less "
-    f"{int(WATERMARK_OVERLAP.total_seconds())} seconds (the same clock-skew "
-    "overlap as the watermark); re-read every list endpoint in full with "
-    "active_only=false, so inactive records are kept, and REPLACE the mirror "
-    "(a record missing from the full read was deleted; upserting would keep "
-    "it); then call this endpoint with `since` set to the noted time. If it "
-    "reports a deletion for an entity, re-read that entity's list in full "
-    "once more: a deletion during an offset-paged read shifts later rows and "
-    "can skip one."
+    "Changes older than that are gone, so a mirror this far behind needs a "
+    "full rebuild from the list endpoints (procedure: bautrey/fpqbo#110)."
 )
 
 SINCE_DESCRIPTION = (
