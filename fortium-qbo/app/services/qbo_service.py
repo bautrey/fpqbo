@@ -445,7 +445,7 @@ class QBOService:
         with _refresh_lock(company.id):
             self.db.refresh(company)
             if company.refresh_token != seen:
-                logger.info("Token for company %s was refreshed by another caller", company.code)
+                logger.info("Company %s: another caller already refreshed it", company.code)
                 return
             self._refresh_token_locked(company)
 
