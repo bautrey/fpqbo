@@ -229,8 +229,8 @@ def test_the_scheduler_selects_the_same_companies_either_column_type(monkeypatch
         def all(self):
             return [due, not_due, never_connected]
 
-    monkeypatch.setattr(mod, "SessionLocal", lambda: SimpleNamespace(
-        query=lambda *a, **k: _Query(), close=lambda: None,
+    monkeypatch.setattr(mod, "SessionLocal", lambda **kw: SimpleNamespace(
+        query=lambda *a, **k: _Query(), close=lambda: None, connection=lambda: None,
     ))
 
     refreshed = []

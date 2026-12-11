@@ -33,7 +33,10 @@ class _StallingResult:
 class _StallingDB:
     """Stands in for a session whose pool checkout is waiting."""
 
+    entered = 0
+
     def execute(self, *a, **k):
+        type(self).entered += 1
         time.sleep(DB_STALL_SECONDS)
         return _StallingResult()
 
@@ -57,13 +60,18 @@ async def _health_latency_while_auth_waits(app, path: str, headers: dict) -> flo
         # The clock starts before the stalled request is scheduled. A blocking
         # dependency freezes the loop inside the sleep below, so starting the
         # clock after it would time a loop that had already recovered.
+        _StallingDB.entered = 0
         start = time.perf_counter()
         stalled = asyncio.create_task(client.get(path, headers=headers))
         await asyncio.sleep(0.05)  # let the stalled request reach the dependency
         health = await client.get("/health")
         elapsed = time.perf_counter() - start
-        await stalled
+        stalled_response = await stalled
     assert health.status_code == 200
+    # The probe only means something if the stalled request really reached the
+    # database lookup, and was refused by it (no key / no admin row found).
+    assert _StallingDB.entered == 1, "the stalled request never reached the database"
+    assert stalled_response.status_code in (401, 403), stalled_response.status_code
     return elapsed
 
 
@@ -190,3 +198,61 @@ def test_request_sessions_do_not_reload_rows_after_commit():
         assert db.expire_on_commit is False
     finally:
         gen.close()
+
+
+@pytest.mark.parametrize("job", ["_refresh_expiring_tokens", "refresh_all_now"])
+def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
+    # A burst can hold every pooled connection; a checkout on the loop would
+    # then freeze the process for the pool timeout, /health included.
+    import threading
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from app.services import token_refresh_scheduler as mod
+    from app.utils.clock import utcnow
+
+    loop_thread = threading.current_thread()
+    events = []
+    company = SimpleNamespace(code="SBX-1", token_expires_at=utcnow() + timedelta(minutes=1))
+
+    class _Query:
+        def filter(self, *a):
+            return self
+
+        def all(self):
+            return [company]
+
+    class _Session:
+        def __init__(self, **kw):
+            events.append(("session", kw.get("expire_on_commit", True)))
+            self.pinned = False
+
+        def connection(self):
+            on_loop = threading.current_thread() is loop_thread
+            events.append(("connection", "loop" if on_loop else "thread"))
+            self.pinned = not on_loop
+
+        def query(self, *a):
+            events.append(("query", self.pinned))
+            return _Query()
+
+        def close(self):
+            pass
+
+    class _Service:
+        def __init__(self, db):
+            self.db = db
+
+        def _refresh_token(self, c):
+            events.append(("refresh", self.db.pinned))
+            self.db.pinned = False  # a commit hands the connection back
+
+    monkeypatch.setattr(mod, "SessionLocal", _Session)
+    monkeypatch.setattr(mod, "QBOService", _Service)
+    sched = mod.TokenRefreshScheduler()
+    asyncio.run(getattr(sched, job)())
+
+    assert ("session", False) in events, events
+    assert ("connection", "loop") not in events, events
+    uses = [e for e in events if e[0] in ("query", "refresh")]
+    assert uses and all(pinned for _, pinned in uses), events
