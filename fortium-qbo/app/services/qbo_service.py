@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -169,6 +170,19 @@ def _changed_since_clause(changed_since: datetime | None) -> str | None:
     if changed_since is None:
         return None
     return timestamp_bound("MetaData.LastUpdatedTime", ">=", changed_since)
+
+
+# One refresh per company at a time. The scheduler runs in a worker thread and
+# a request can refresh on the event loop; Intuit rotates the refresh token, so
+# two overlapping refreshes leave the loser holding a spent token, and its
+# failure path would mark a healthy company refresh_failed.
+_REFRESH_LOCKS: dict[int, threading.Lock] = {}
+_REFRESH_LOCKS_GUARD = threading.Lock()
+
+
+def _refresh_lock(company_id: int) -> threading.Lock:
+    with _REFRESH_LOCKS_GUARD:
+        return _REFRESH_LOCKS.setdefault(company_id, threading.Lock())
 
 
 # token_status values meaning "do not even try this company" — a human has
@@ -422,7 +436,23 @@ class QBOService:
 
         IMPORTANT: Intuit rotates refresh tokens on each refresh.
         If we successfully refresh but fail to save, we lose the new token.
+
+        Serialized per company. A caller that waited for another refresh
+        re-reads the row, and when the refresh token changed meanwhile it uses
+        that result instead of spending the old token.
         """
+        seen = company.refresh_token
+        with _refresh_lock(company.id):
+            self.db.refresh(company)
+            if company.refresh_token != seen:
+                logger.info("Token for company %s was refreshed by another caller", company.code)
+                return
+            self._refresh_token_locked(company)
+
+    def _refresh_token_locked(self, company: QboCompany) -> None:
+        # Read now: a rollback below expires `company`, and reading it after
+        # that would reload the row, on the event loop for an in-request refresh.
+        code = company.code
         credentials = settings.get_qbo_credentials(
             company.region, is_sandbox=company.is_sandbox
         )
@@ -462,15 +492,20 @@ class QBOService:
             company.token_status = "active"
 
             self.db.commit()
-            logger.info(f"Refreshed token for company {company.code}")
+            logger.info(f"Refreshed token for company {code}")
 
         except Exception as e:
             # Log the error with details
-            logger.error(f"Token refresh failed for company {company.code}: {e}")
+            logger.error(f"Token refresh failed for company {code}: {e}")
 
             # Try to mark the company as needing reconnection
             try:
-                self.db.rollback()
+                # Roll back only what this method left pending (a failed save).
+                # When Intuit's refresh itself failed nothing is pending, and a
+                # rollback would release the request's connection and expire
+                # `company`, so the write below would wait on the pool.
+                if self.db.dirty or self.db.new:
+                    self.db.rollback()
                 company.token_status = "refresh_failed"
                 self.db.commit()
             except Exception as db_error:
@@ -493,7 +528,7 @@ class QBOService:
             # a real improvement and it is filed, not smuggled in at the end
             # of a review with nobody left to look at it.
             raise QboUnavailable(
-                f"Token refresh failed for {company.code}. "
+                f"Token refresh failed for {code}. "
                 f"Please reconnect at /admin/companies. Error: {e}"
             )
 

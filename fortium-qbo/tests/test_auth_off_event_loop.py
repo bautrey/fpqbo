@@ -235,3 +235,149 @@ def test_qbo_callback_reads_the_company_code_before_committing():
         if "existing." in lines[i]
     ]
     assert reads_after == [], reads_after
+
+
+def test_api_key_routes_have_no_sync_dependency_after_auth(monkeypatch):
+    # A sync dependency (e.g. a router's _get_service) needs a worker thread
+    # while verify_api_key's connection is held; under a burst every worker
+    # can be an auth call waiting on the pool, so the holder never finishes.
+    from fastapi.routing import iter_route_contexts
+
+    from app.database import get_db
+
+    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from app.main import app
+
+    def calls(dependant):
+        for d in getattr(dependant, "dependencies", []):
+            yield d.call
+            yield from calls(d)
+
+    sync = set()
+    for r in iter_route_contexts(app.routes):
+        deps = list(calls(getattr(r, "dependant", None)))
+        if verify_api_key not in deps:
+            continue
+        for c in deps:
+            if c in (verify_api_key, get_db) or not callable(c):
+                continue
+            if not inspect.iscoroutinefunction(c) and not inspect.iscoroutinefunction(
+                getattr(c, "__call__", None)
+            ):
+                sync.add(f"{c.__module__}.{getattr(c, '__qualname__', c)}")
+    assert sorted(sync) == []
+
+
+class _RefreshDB:
+    """A request's session over one shared company row."""
+
+    def __init__(self, row):
+        self.row = row
+        self.rollbacks = 0
+        self.dirty = self.new = ()
+
+    def refresh(self, obj):
+        obj.refresh_token = self.row["refresh_token"]
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+def _patch_refresh(monkeypatch, refresh_impl):
+    from types import SimpleNamespace
+
+    from app.services import qbo_service as mod
+
+    class _Auth:
+        def __init__(self, **kw):
+            self.refresh_token = kw["refresh_token"]
+            self.access_token = kw["access_token"]
+
+        def refresh(self):
+            refresh_impl(self)
+
+    monkeypatch.setattr(mod, "AuthClient", _Auth)
+    monkeypatch.setattr(mod, "apply_token_expiries", lambda company, client: None)
+    monkeypatch.setattr(
+        mod,
+        "settings",
+        SimpleNamespace(
+            get_qbo_credentials=lambda region, is_sandbox=False: ("id", "secret"),
+            qbo_callback_url="https://example.invalid/callback",
+        ),
+    )
+    return mod
+
+
+def _company(token):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=99, code="SBX-1", region="US", is_sandbox=False,
+        access_token="a", refresh_token=token, token_status="active",
+    )
+
+
+def test_concurrent_refreshes_of_one_company_spend_the_token_once(monkeypatch):
+    import threading
+    import time
+
+    state = {"active": 0, "peak": 0, "calls": 0}
+    lock = threading.Lock()
+
+    def slow_refresh(client):
+        with lock:
+            state["active"] += 1
+            state["calls"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.2)
+        client.refresh_token = client.refresh_token + "-rotated"
+        with lock:
+            state["active"] -= 1
+
+    mod = _patch_refresh(monkeypatch, slow_refresh)
+    row = {"refresh_token": "r0"}
+
+    def run():
+        db = _RefreshDB(row)
+        svc = mod.QBOService.__new__(mod.QBOService)
+        svc.db = db
+        company = _company("r0")
+
+        def commit():
+            row["refresh_token"] = company.refresh_token
+
+        db.commit = commit
+        svc._refresh_token(company)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert state["peak"] == 1
+    assert state["calls"] == 1
+    assert row["refresh_token"] == "r0-rotated"
+
+
+def test_a_failed_intuit_refresh_neither_rolls_back_nor_rereads_the_company(monkeypatch):
+    from app.services.qbo_service import QboUnavailable
+
+    def boom(client):
+        raise RuntimeError("intuit 503")
+
+    mod = _patch_refresh(monkeypatch, boom)
+    row = {"refresh_token": "r0"}
+    db = _RefreshDB(row)
+    svc = mod.QBOService.__new__(mod.QBOService)
+    svc.db = db
+    company = _company("r0")
+
+    with pytest.raises(QboUnavailable) as caught:
+        svc._refresh_token(company)
+    assert db.rollbacks == 0
+    assert "SBX-1" in str(caught.value)
+    assert company.token_status == "refresh_failed"

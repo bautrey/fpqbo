@@ -211,7 +211,8 @@ def test_a_failed_refresh_is_503_and_above_all_is_not_a_404(monkeypatch):
         ),
     )
     svc.db = SimpleNamespace(
-        query=svc.db.query, commit=lambda: None, rollback=lambda: None
+        query=svc.db.query, commit=lambda: None, rollback=lambda: None,
+        refresh=lambda obj: None, dirty=(), new=(),
     )
 
     with pytest.raises(QboUnavailable) as caught:
