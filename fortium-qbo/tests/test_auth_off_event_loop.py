@@ -359,6 +359,19 @@ def test_a_second_company_lookup_after_a_commit_runs_no_sql(tmp_path):
         engine.dispose()
 
 
+def test_admin_api_key_handlers_run_in_the_threadpool():
+    # They make only blocking session calls (create commits, then refreshes,
+    # which checks a connection out again). As `async def` those checkouts
+    # ran on the event loop and could freeze it under pool contention.
+    import inspect
+
+    from app.routers import api_keys
+
+    handlers = [r.endpoint for r in api_keys.router.routes]
+    assert len(handlers) >= 4, handlers
+    assert not [h.__name__ for h in handlers if inspect.iscoroutinefunction(h)]
+
+
 def test_a_failed_token_save_rolls_back_before_recording_the_failure(monkeypatch):
     # A failed flush leaves the session needing a rollback with nothing dirty;
     # without it the refresh_failed commit raises PendingRollbackError.
