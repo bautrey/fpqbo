@@ -35,10 +35,18 @@ WATERMARK_HEADER = "X-Changes-Watermark"
 # rows edited near the watermark come back on the next call by design.
 WATERMARK_OVERLAP = timedelta(seconds=120)
 
+# How far back QuickBooks' change feed reaches. Measured on sandbox 5 on
+# 2026-12-11: a `since` 31 or 35 days back got a 200 with exactly the rows of
+# a 30-day request, so QuickBooks clips the window instead of refusing it, and
+# a caller would never learn it had missed days 31 and older.
+CDC_LOOKBACK = timedelta(days=30)
+
 SINCE_DESCRIPTION = (
     "Return records QuickBooks changed or deleted at or after this instant. "
     "ISO 8601 with an explicit offset, e.g. 2026-09-18T14:32:07Z; a value "
-    "without one is a 422. Pass the previous response's X-Changes-Watermark."
+    "without one is a 422. More than 30 days ago is a 422: QuickBooks keeps "
+    "30 days of changes, so re-read the list endpoints in full instead. "
+    "Pass the previous response's X-Changes-Watermark."
 )
 
 ENTITIES_DESCRIPTION = (
@@ -107,9 +115,9 @@ async def list_changes(
     """Records QuickBooks changed or deleted since `since`, one row each.
 
     Each row is `{"entity", "id", "deleted", "record"}`. Deletions appear
-    here and nowhere else. QuickBooks keeps about 30 days of changes; a
-    `since` older than that is QuickBooks' refusal, never an empty list.
-    503 when the answer reaches QuickBooks' 1,000-object limit, counted
+    here and nowhere else. QuickBooks keeps 30 days of changes and answers an
+    older `since` with the last 30 days only, so this route refuses one with
+    a 422 before asking. 503 when the answer reaches QuickBooks' 1,000-object limit, counted
     across every entity asked for.
     """
     request_start = utcnow()
@@ -118,6 +126,22 @@ async def list_changes(
         reason="this endpoint takes `since`; send the instant there",
     )
     parsed_since = parse_timestamp_param(since, field="since")
+    if parsed_since < request_start - CDC_LOOKBACK:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "since_out_of_window",
+                    "loc": ("query", "since"),
+                    "msg": (
+                        "more than 30 days ago. QuickBooks keeps 30 days of "
+                        "changes and would answer with only those, silently "
+                        "dropping the rest. Re-read the list endpoints in full, "
+                        "then call again with a recent `since`."
+                    ),
+                    "input": since,
+                }
+            ]
+        )
     names = _parse_entities(entities)
     try:
         rows = await qbo.get_changes(
