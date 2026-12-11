@@ -319,6 +319,64 @@ class _ChangesService:
         return rows
 
 
+@pytest.fixture(autouse=True)
+def _clock_near_t(monkeypatch):
+    # T is a fixed instant; keep the route's clock a day after it so the
+    # 30-day window check sees T as recent. Tests that set their own clock
+    # override this.
+    monkeypatch.setattr(changes, "utcnow", lambda: T + timedelta(days=1))
+
+
+@pytest.mark.parametrize(
+    "age, status",
+    [
+        (timedelta(days=29), 200),
+        (timedelta(days=30) - timedelta(hours=1, minutes=1), 200),
+        # At the edge QuickBooks reads the request a moment later, by which
+        # time the `since` is past 30 days and would come back clipped.
+        (timedelta(days=30) - timedelta(minutes=30), 422),
+        (timedelta(days=30), 422),
+        (timedelta(days=31), 422),
+        (timedelta(days=35), 422),
+    ],
+)
+def test_since_beyond_the_30_day_window_is_422_and_reaches_no_service(
+    monkeypatch, age, status
+):
+    # Measured 2026-12-11 on sandbox 5: QuickBooks answers 31 and 35 days with
+    # the same rows as 30, silently clipping the window.
+    now = datetime(2026, 12, 11, 13, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(changes, "utcnow", lambda: now)
+    service = _ChangesService()
+    since = (now - age).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res = _app(service).get("/api/changes", params={"company_id": 1, "since": since})
+
+    assert res.status_code == status, res.text
+    if status == 422:
+        (err,) = res.json()["detail"]
+        assert err["loc"] == ["query", "since"]
+        assert "30 days" in err["msg"]
+        assert "full rebuild" in err["msg"]
+        assert service.calls == []
+    else:
+        assert len(service.calls) == 1
+
+
+def test_default_entities_are_the_measured_list():
+    # TRD-008: each name was sent alone to /api/changes on sandbox 5 on
+    # 2026-12-11 and QuickBooks answered 200 for every one. Changing the
+    # defaults means measuring again.
+    from app.services.qbo_service import CDC_DEFAULT_ENTITIES
+
+    assert sorted(CDC_DEFAULT_ENTITIES) == sorted([
+        "Account", "Bill", "BillPayment", "Class", "CreditMemo", "Customer",
+        "Department", "Deposit", "Employee", "Estimate", "Invoice", "Item",
+        "JournalEntry", "Payment", "PaymentMethod", "Purchase", "PurchaseOrder",
+        "RefundReceipt", "SalesReceipt", "Term", "Transfer", "Vendor",
+        "VendorCredit",
+    ])
+
+
 def _app(service, *, verify=None, db=None):
     app = FastAPI()
     app.include_router(changes.router, prefix="/api")
