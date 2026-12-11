@@ -449,9 +449,11 @@ class QBOService:
             redirect_uri=settings.qbo_callback_url,
         )
 
+        saving = False
         try:
             # Refresh the token - this INVALIDATES the old refresh token!
             auth_client.refresh()
+            saving = True
 
             # CRITICAL: Save new tokens immediately
             # If this fails, the old refresh token is already invalid
@@ -473,11 +475,12 @@ class QBOService:
 
             # Try to mark the company as needing reconnection
             try:
-                # Roll back only what a failed save left pending. When Intuit
-                # itself failed nothing is pending, and a rollback would hand
+                # Roll back only after a failed save: a failed flush leaves
+                # the session needing it even with nothing dirty. When Intuit
+                # itself failed nothing was written, and a rollback would hand
                 # the connection back, so the write below would wait on the
                 # pool (from the event loop, for the scheduler and requests).
-                if self.db.dirty or self.db.new:
+                if saving:
                     self.db.rollback()
                 company.token_status = "refresh_failed"
                 self.db.commit()

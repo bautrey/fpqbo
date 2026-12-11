@@ -213,7 +213,10 @@ def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
 
     loop_thread = threading.current_thread()
     events = []
-    company = SimpleNamespace(code="SBX-1", token_expires_at=utcnow() + timedelta(minutes=1))
+    company = SimpleNamespace(
+        code="SBX-1", token_status="active", refresh_token="r",
+        token_expires_at=utcnow() + timedelta(minutes=1),
+    )
 
     class _Query:
         def filter(self, *a):
@@ -233,10 +236,8 @@ def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
             self.pinned = not on_loop
 
         def refresh(self, obj):
-            # A reload checks a connection out, like connection().
             on_loop = threading.current_thread() is loop_thread
-            events.append(("reload", "loop" if on_loop else "thread"))
-            self.pinned = not on_loop
+            events.append(("reload", "loop" if on_loop else "thread", self.pinned))
 
         def query(self, *a):
             events.append(("query", self.pinned))
@@ -262,11 +263,112 @@ def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
     assert ("connection", "loop") not in events, events
     uses = [e for e in events if e[0] in ("query", "refresh")]
     assert uses and all(pinned for _, pinned in uses), events
-    # Each refresh works from a row re-read just before it, in a thread: a
-    # request may have rotated the refresh token while the job was waiting.
-    for i, e in enumerate(events):
-        if e[0] == "refresh":
-            assert events[i - 1] == ("reload", "thread"), events
+    # Each refresh works from a row re-read just before it, on the loop over a
+    # connection checked out in a thread. A read in the thread could run while
+    # a request's refresh (on the loop) commits, and then spend the token that
+    # refresh rotated away.
+    refreshes = [i for i, e in enumerate(events) if e[0] == "refresh"]
+    assert refreshes, events
+    for i in refreshes:
+        assert events[i - 2] == ("connection", "thread"), events
+        assert events[i - 1] == ("reload", "loop", True), events
+
+
+@pytest.mark.parametrize("job", ["_refresh_expiring_tokens", "refresh_all_now"])
+def test_scheduler_skips_a_company_disconnected_while_it_waited(monkeypatch, job):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from app.services import token_refresh_scheduler as mod
+    from app.utils.clock import utcnow
+
+    company = SimpleNamespace(
+        code="SBX-1", token_status="active", refresh_token="r",
+        token_expires_at=utcnow() + timedelta(minutes=1),
+    )
+    refreshed = []
+
+    class _Query:
+        def filter(self, *a):
+            return self
+
+        def all(self):
+            return [company] if company.token_status != "disconnected" else []
+
+    class _Session:
+        def __init__(self, **kw):
+            pass
+
+        def connection(self):
+            pass
+
+        def refresh(self, obj):
+            # An admin disconnected the company after the job selected it.
+            obj.token_status, obj.refresh_token = "disconnected", None
+
+        def query(self, *a):
+            return _Query()
+
+        def close(self):
+            pass
+
+    class _Service:
+        def __init__(self, db):
+            pass
+
+        def _refresh_token(self, c):
+            refreshed.append(c.code)
+
+    monkeypatch.setattr(mod, "SessionLocal", _Session)
+    monkeypatch.setattr(mod, "QBOService", _Service)
+    asyncio.run(getattr(mod.TokenRefreshScheduler(), job)())
+    assert refreshed == []
+
+
+def test_a_failed_token_save_rolls_back_before_recording_the_failure(monkeypatch):
+    # A failed flush leaves the session needing a rollback with nothing dirty;
+    # without it the refresh_failed commit raises PendingRollbackError.
+    from types import SimpleNamespace
+
+    from app.services import qbo_service as mod
+
+    class _Auth:
+        access_token, refresh_token = "a2", "r2"
+
+        def __init__(self, **kw):
+            pass
+
+        def refresh(self):
+            pass
+
+    calls = []
+
+    def _commit():
+        calls.append("commit")
+        if calls.count("commit") == 1:
+            raise RuntimeError("flush failed")
+
+    monkeypatch.setattr(mod, "AuthClient", _Auth)
+    monkeypatch.setattr(mod, "apply_token_expiries", lambda c, a: None)
+    monkeypatch.setattr(
+        mod,
+        "settings",
+        SimpleNamespace(
+            get_qbo_credentials=lambda region, is_sandbox=False: ("id", "secret"),
+            qbo_callback_url="https://example.invalid/callback",
+        ),
+    )
+    svc = mod.QBOService.__new__(mod.QBOService)
+    svc.db = SimpleNamespace(
+        dirty=(), new=(), rollback=lambda: calls.append("rollback"), commit=_commit,
+    )
+    company = SimpleNamespace(
+        code="SBX-1", region="US", is_sandbox=False,
+        access_token="a", refresh_token="r", token_status="active",
+    )
+    with pytest.raises(mod.QboUnavailable):
+        svc._refresh_token(company)
+    assert calls == ["commit", "rollback", "commit"], calls
 
 
 def test_a_failed_intuit_refresh_does_not_roll_back_a_clean_session(monkeypatch):
