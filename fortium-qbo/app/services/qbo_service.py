@@ -349,7 +349,12 @@ class QBOService:
         409 says one company needs reconnecting at /admin/companies and the
         other three are fine.
         """
-        company = self.db.query(QboCompany).filter(QboCompany.id == company_id).first()
+        # `get`, not a query: once the request has loaded the row it comes from
+        # the session with no SQL. Many methods reach here again after
+        # `_get_client`, and an in-request token refresh commits, handing the
+        # connection back; a query then would check one out on the event loop
+        # and, under pool contention, freeze it (2026-12-10 outage).
+        company = self.db.get(QboCompany, company_id)
         if not company:
             raise QboNotFound(f"QBO company not found: {company_id}")
         if company.token_status in RECONNECT_REQUIRED_STATUSES:
@@ -423,6 +428,9 @@ class QBOService:
         IMPORTANT: Intuit rotates refresh tokens on each refresh.
         If we successfully refresh but fail to save, we lose the new token.
         """
+        # Read now: a rollback below expires `company`, and reading it after
+        # that would reload the row.
+        code = company.code
         credentials = settings.get_qbo_credentials(
             company.region, is_sandbox=company.is_sandbox
         )
@@ -446,9 +454,11 @@ class QBOService:
             redirect_uri=settings.qbo_callback_url,
         )
 
+        saving = False
         try:
             # Refresh the token - this INVALIDATES the old refresh token!
             auth_client.refresh()
+            saving = True
 
             # CRITICAL: Save new tokens immediately
             # If this fails, the old refresh token is already invalid
@@ -462,15 +472,21 @@ class QBOService:
             company.token_status = "active"
 
             self.db.commit()
-            logger.info(f"Refreshed token for company {company.code}")
+            logger.info(f"Refreshed token for company {code}")
 
         except Exception as e:
             # Log the error with details
-            logger.error(f"Token refresh failed for company {company.code}: {e}")
+            logger.error(f"Token refresh failed for company {code}: {e}")
 
             # Try to mark the company as needing reconnection
             try:
-                self.db.rollback()
+                # Roll back only after a failed save: a failed flush leaves
+                # the session needing it even with nothing dirty. When Intuit
+                # itself failed nothing was written, and a rollback would hand
+                # the connection back, so the write below would wait on the
+                # pool (from the event loop, for the scheduler and requests).
+                if saving:
+                    self.db.rollback()
                 company.token_status = "refresh_failed"
                 self.db.commit()
             except Exception as db_error:
@@ -493,7 +509,7 @@ class QBOService:
             # a real improvement and it is filed, not smuggled in at the end
             # of a review with nobody left to look at it.
             raise QboUnavailable(
-                f"Token refresh failed for {company.code}. "
+                f"Token refresh failed for {code}. "
                 f"Please reconnect at /admin/companies. Error: {e}"
             )
 

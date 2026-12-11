@@ -57,12 +57,15 @@ def _get_engine_kwargs() -> dict:
     """Get database engine kwargs based on database URL."""
     if settings.database_url.startswith("sqlite"):
         return {"connect_args": {"check_same_thread": False}}
-    # For Supabase Transaction pooler: use minimal local pooling
-    # since Supabase handles connection pooling on their side
+    # Render Postgres (since 2026-05-22) has no external pooler; the old 3 + 2
+    # was sized for Supabase's. Every in-flight request holds one connection,
+    # so 5 let one caller's burst of concurrent reads exhaust the pool and take
+    # the service down on 2026-12-10. The shared cluster allows ~100
+    # connections with ~58 in use; 15 here (30 during a deploy overlap) fits.
     return {
         "pool_pre_ping": True,  # Check connections before use
-        "pool_size": 3,  # Small local pool
-        "max_overflow": 2,  # Allow some overflow
+        "pool_size": 10,
+        "max_overflow": 5,
         "pool_recycle": 300,  # Recycle connections every 5 min
         "pool_timeout": 30,  # Wait up to 30s for connection
     }
@@ -168,8 +171,16 @@ def _add_column_if_missing(
 
 
 def get_db() -> Generator[Session, None, None]:
-    """Dependency that provides a database session."""
-    db = SessionLocal()
+    """Dependency that provides a database session.
+
+    expire_on_commit=False: async routes use this session on the event loop.
+    With expiry, reading any attribute after a commit (verify_api_key's
+    last_used_at commit, an in-request token refresh) reloads the row there,
+    checking a connection out of the pool on the loop. When the pool is
+    exhausted that freezes the whole process (outage 2026-12-10). Every column
+    default here is set in Python at flush, so nothing needs a reload.
+    """
+    db = SessionLocal(expire_on_commit=False)
     try:
         yield db
     except Exception:

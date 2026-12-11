@@ -25,6 +25,19 @@ logger = logging.getLogger(__name__)
 # Refresh tokens that expire within this time
 REFRESH_THRESHOLD = timedelta(minutes=20)
 
+
+async def _reload(db: Session, company: QboCompany) -> None:
+    """Re-read `company` just before its refresh.
+
+    The connection is checked out in a thread, so a pool wait never blocks
+    the event loop. The read itself runs on the loop: from it to the
+    refresh's commit nothing awaits, so a request refreshing the same company
+    (also on the loop) cannot slip in between the read and the spend of the
+    refresh token. Intuit rotates that token on every refresh.
+    """
+    await asyncio.to_thread(db.connection)
+    db.refresh(company)
+
 # How often to check for tokens needing refresh
 CHECK_INTERVAL_SECONDS = 45 * 60  # 45 minutes
 
@@ -73,7 +86,11 @@ class TokenRefreshScheduler:
 
     async def _refresh_expiring_tokens(self):
         """Refresh all tokens that are expiring soon."""
-        db = SessionLocal()
+        # Connections are checked out in a worker thread before each use, so a
+        # pool wait (up to 30s when a burst holds every connection) never runs
+        # on the event loop. No expiry on commit, so reading a company after a
+        # refresh commits does not reload it there either (outage 2026-12-10).
+        db = SessionLocal(expire_on_commit=False)
         try:
             # The expiry comparison happens in Python, not in SQL.
             #
@@ -91,6 +108,7 @@ class TokenRefreshScheduler:
             # types and independent of any server setting. The candidate set
             # is the connected companies, which is a handful.
             threshold = utcnow() + REFRESH_THRESHOLD
+            await asyncio.to_thread(db.connection)
             candidates = db.query(QboCompany).filter(
                 QboCompany.token_status == "active",
                 QboCompany.refresh_token.isnot(None),
@@ -113,6 +131,17 @@ class TokenRefreshScheduler:
             qbo_service = QBOService(db)
             for company in companies:
                 try:
+                    # While this job waited, a request may have refreshed the
+                    # company or an admin disconnected it: decide on the row
+                    # as it is now.
+                    await _reload(db, company)
+                    if (
+                        company.token_status != "active"
+                        or company.refresh_token is None
+                        or company.token_expires_at is None
+                        or as_utc(company.token_expires_at) > threshold
+                    ):
+                        continue
                     qbo_service._refresh_token(company)
                     logger.info(f"Proactively refreshed token for {company.code}")
                 except Exception as e:
@@ -127,10 +156,11 @@ class TokenRefreshScheduler:
         Returns:
             Dict with refresh results
         """
-        db = SessionLocal()
+        db = SessionLocal(expire_on_commit=False)  # see _refresh_expiring_tokens
         results = {"refreshed": [], "failed": [], "skipped": []}
 
         try:
+            await asyncio.to_thread(db.connection)
             companies = db.query(QboCompany).filter(
                 QboCompany.token_status.in_(["active", "refresh_failed"]),
                 QboCompany.refresh_token.isnot(None),
@@ -139,6 +169,12 @@ class TokenRefreshScheduler:
             qbo_service = QBOService(db)
             for company in companies:
                 try:
+                    await _reload(db, company)  # see _refresh_expiring_tokens
+                    if (
+                        company.token_status not in ("active", "refresh_failed")
+                        or company.refresh_token is None
+                    ):
+                        continue
                     qbo_service._refresh_token(company)
                     results["refreshed"].append(company.code)
                     logger.info(f"Manually refreshed token for {company.code}")
@@ -147,6 +183,7 @@ class TokenRefreshScheduler:
                     logger.error(f"Failed to refresh token for {company.code}: {e}")
 
             # Find disconnected companies
+            await asyncio.to_thread(db.connection)
             disconnected = db.query(QboCompany).filter(
                 QboCompany.token_status == "disconnected"
             ).all()

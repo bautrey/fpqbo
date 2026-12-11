@@ -86,7 +86,7 @@ def _svc(company=None):
         def first(self):
             return company
 
-    svc.db = SimpleNamespace(query=lambda *a, **k: _Q())
+    svc.db = SimpleNamespace(query=lambda *a, **k: _Q(), get=lambda model, ident: company)
     return svc
 
 
@@ -211,7 +211,7 @@ def test_a_failed_refresh_is_503_and_above_all_is_not_a_404(monkeypatch):
         ),
     )
     svc.db = SimpleNamespace(
-        query=svc.db.query, commit=lambda: None, rollback=lambda: None
+        query=svc.db.query, get=svc.db.get, commit=lambda: None, rollback=lambda: None
     )
 
     with pytest.raises(QboUnavailable) as caught:
