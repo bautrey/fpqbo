@@ -34,7 +34,7 @@ def generate_api_key() -> tuple[str, str, str]:
     return full_key, key_hash, key_prefix
 
 
-async def verify_api_key(
+def verify_api_key(
     request: Request,
     x_api_key: Annotated[str | None, Header()] = None,
     company_id: Annotated[int | None, Query()] = None,
@@ -45,6 +45,11 @@ async def verify_api_key(
 
     Returns the ApiKey object if valid.
     Raises HTTPException 401 if missing or invalid.
+
+    Plain `def` on purpose: FastAPI runs it in the threadpool. As `async def`
+    its blocking session calls ran on the event loop, so a pool wait (up to
+    30s) froze the whole process and took the service down on 2026-12-10
+    (tests/test_auth_off_event_loop.py).
     """
     if not x_api_key:
         raise HTTPException(
@@ -101,10 +106,19 @@ async def verify_api_key(
             detail="This API key is read-only.",
         )
 
+    # The commit above handed the connection back to the pool. Take one again
+    # here, in the threadpool: FastAPI shares this session with the route's
+    # QBOService for the rest of the request, so the service's synchronous
+    # queries (run on the event loop) reuse this connection instead of waiting
+    # on the pool there. Routes behind this dependency stay `async def`: a sync
+    # route would need a second worker thread while holding the connection,
+    # and a burst of auth calls waiting on the pool can occupy every worker
+    # (tests/test_auth_off_event_loop.py).
+    db.connection()
     return api_key
 
 
-async def log_request(
+def log_request(
     request: Request,
     status_code: int,
     db: Session,
@@ -126,7 +140,7 @@ async def log_request(
 RequireApiKey = Annotated[ApiKey, Depends(verify_api_key)]
 
 
-async def require_admin(
+def require_admin(  # sync for the same reason as verify_api_key
     auth_session: Annotated[str | None, Cookie()] = None,
     db: Session = Depends(get_db),
 ) -> AdminUser:

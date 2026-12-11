@@ -12,7 +12,6 @@ those vectors skipped the check yet still resolved the target company; unit
 tests that passed clean strings missed it entirely.
 """
 
-import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +48,9 @@ class _FakeDB:
     def commit(self):
         pass
 
+    def connection(self):
+        pass
+
 
 def _make_key(company_id: int = 1, can_write: bool = True):
     # can_write defaults True here so this file keeps testing what it is about —
@@ -68,8 +70,9 @@ def _make_key(company_id: int = 1, can_write: bool = True):
 # ---------------------------------------------------------------------------
 
 
-def _run(coro):
-    return asyncio.run(coro)
+def _run(result):
+    # verify_api_key is sync now (tests/test_auth_off_event_loop.py).
+    return result
 
 
 class _FakeRequest:
