@@ -48,7 +48,7 @@ ENTITIES_DESCRIPTION = (
 )
 
 
-def _get_service(db: Session = Depends(get_db)) -> QBOService:
+async def _get_service(db: Session = Depends(get_db)) -> QBOService:
     return get_qbo_service(db)
 
 
