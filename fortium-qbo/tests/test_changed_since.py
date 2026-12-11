@@ -231,13 +231,23 @@ CHANGED_SINCE_REFUSED = {
     "/api/bill-payments/by-bill/{bill_id}": "bounded by the bill",
     "/api/vendors/lookup": "bounded by one name or email",
     "/api/accounts/lookup": "bounded by one name",
+    # Takes `since`; a caller reaching for the list-endpoint name is told so.
+    "/api/changes": "takes since instead",
 }
 
 
 def _refusing():
-    from app.routers import accounts, bill_payments, recurring, reference, vendors
+    from app.routers import (
+        accounts,
+        bill_payments,
+        changes,
+        recurring,
+        reference,
+        vendors,
+    )
 
     return [
+        (changes, "/changes", {"since": T_TEXT}),
         (recurring, "/recurring-transactions/", {}),
         (reference, "/reference/exchange-rates", {}),
         (bill_payments, "/bill-payments/by-bill/7", {}),

@@ -76,6 +76,7 @@ from app.utils.qbo_query import (
     id_in,
     string_equals,
     timestamp_bound,
+    timestamp_literal,
 )
 from app.utils.token_status import apply_token_expiries
 from app.utils.clock import as_utc, utcnow
@@ -123,6 +124,35 @@ QBO_PAGE_ORDER_BY = "Id"
 # not payments, so the type is matched rather than assumed.
 BILL_PAYMENT_LINK_PREFIX = "BillPayment"
 
+# Change data capture (#33). The entity names QuickBooks' CDC endpoint
+# accepts. Intuit's CDC guide (developer.intuit.com, "Change data capture
+# operation", read 2026-12-08) excludes JournalCode, TaxAgency,
+# TimeActivity, TaxCode and TaxRate; TRD-008 measures the rest on sandbox.
+CDC_SUPPORTED_ENTITIES = frozenset({
+    "Account", "Bill", "BillPayment", "Budget", "Class", "CreditMemo",
+    "Customer", "Department", "Deposit", "Employee", "Estimate", "Invoice",
+    "Item", "JournalEntry", "Payment", "PaymentMethod", "Purchase",
+    "PurchaseOrder", "RefundReceipt", "SalesReceipt", "Term", "Transfer",
+    "Vendor", "VendorCredit",
+})
+
+# What `/api/changes` asks for when the caller names nothing: the supported
+# types that also have a list endpoint here, so every row can be re-read
+# through this API (PRD REQ-002). Budget has none.
+CDC_DEFAULT_ENTITIES = (
+    "Account", "Bill", "BillPayment", "Class", "CreditMemo", "Customer",
+    "Department", "Deposit", "Employee", "Estimate", "Invoice", "Item",
+    "JournalEntry", "Payment", "PaymentMethod", "Purchase", "PurchaseOrder",
+    "RefundReceipt", "SalesReceipt", "Term", "Transfer", "Vendor",
+    "VendorCredit",
+)
+
+# Intuit caps one CDC response at 1,000 objects in total, across every
+# entity asked for, and says so nowhere in the response. An answer of that
+# size may be cut short, so it is refused rather than returned as if it were
+# whole (Article II).
+CDC_RESPONSE_CAP = 1000
+
 # Raw transport-level errors that indicate a transient network blip rather
 # than a deterministic client error. The SDK transports over `requests`
 # (OAuth2Session), so requests errors surface unwrapped; the httpx errors
@@ -169,6 +199,69 @@ def _changed_since_clause(changed_since: datetime | None) -> str | None:
     if changed_since is None:
         return None
     return timestamp_bound("MetaData.LastUpdatedTime", ">=", changed_since)
+
+
+def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
+    """Turn QuickBooks' CDC answer into `{entity, id, deleted, record}` rows.
+
+    The answer nests groups as `CDCResponse[*].QueryResponse[*].<Entity>`,
+    each group a list beside scalar keys (`startPosition`, `maxResults`).
+    A deletion arrives as a stub carrying `status: "Deleted"`; `record` keeps
+    whatever QuickBooks sent, stub or entity.
+
+    Raises:
+        QboUnavailable: the answer has no `CDCResponse`, or it holds
+            `CDC_RESPONSE_CAP` objects in total and may be cut short. No rows
+            are returned.
+    """
+    if not isinstance(result, dict) or "CDCResponse" not in result:
+        raise QboUnavailable(
+            "QuickBooks answered the change query without a CDCResponse, so "
+            "what changed is unknown; retry."
+        )
+    groups: list[tuple[str, list]] = []
+    for response in result["CDCResponse"]:
+        # An element holding a Fault, or nothing, describes no changes; an
+        # empty list from it would be read as "nothing changed".
+        if "QueryResponse" not in response:
+            raise QboUnavailable(
+                "QuickBooks answered part of the change query without results "
+                f"({', '.join(response) or 'empty'}), so what changed is "
+                "unknown; retry."
+            )
+        for group in response["QueryResponse"]:
+            # A group can carry its own Fault for one entity while the others
+            # answer; skipping it would read that entity as unchanged.
+            if not isinstance(group, dict) or "Fault" in group:
+                raise QboUnavailable(
+                    "QuickBooks failed part of the change query "
+                    f"({group.get('Fault') if isinstance(group, dict) else group!r}), "
+                    "so what changed is unknown; retry."
+                )
+            for entity, objects in group.items():
+                if isinstance(objects, list):
+                    groups.append((entity, objects))
+    total = sum(len(objects) for _, objects in groups)
+    if total >= CDC_RESPONSE_CAP:
+        counts = ", ".join(f"{entity} {len(objects)}" for entity, objects in groups)
+        raise QboUnavailable(
+            f"QuickBooks returned {total} changed records ({counts}), its "
+            f"limit for one answer, so the answer may be cut short and nothing "
+            f"was returned. Ask again with `entities` split across several "
+            f"calls. A type that reaches the limit on its own can be paged "
+            f"with `changed_since` on its list endpoint where one exists; "
+            f"deletions do not appear there."
+        )
+    return [
+        {
+            "entity": entity,
+            "id": obj.get("Id"),
+            "deleted": obj.get("status") == "Deleted",
+            "record": obj,
+        }
+        for entity, objects in groups
+        for obj in objects
+    ]
 
 
 # token_status values meaning "do not even try this company" — a human has
@@ -2989,6 +3082,53 @@ class QBOService:
 
         result = await self._to_thread_with_retry(_fetch, op="get_company_info")
         return result.to_dict() if result else None
+
+    # -------------------------------------------------------------------------
+    # Change data capture (#33)
+    # -------------------------------------------------------------------------
+
+    async def get_changes(
+        self,
+        company_id: int,
+        since: datetime,
+        entities: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Everything QuickBooks recorded as changed or deleted since `since`.
+
+        Calls the client's raw `change_data_capture` with a string built here,
+        because the SDK's `quickbooks.cdc` wrapper runs a datetime through
+        `qb_datetime_format`, which drops the offset. The raw answer also keeps
+        each deleted object's `status`.
+
+        Raises:
+            HTTPException: QuickBooks refused the request (`qbo_refusal`), for
+                example a `since` outside its lookback window.
+            QboUnavailable: the answer was a Fault the SDK discarded, had no
+                CDCResponse, or the answer reached `CDC_RESPONSE_CAP`.
+        """
+        names = list(entities) if entities else list(CDC_DEFAULT_ENTITIES)
+        since_text = timestamp_literal(since, label="since")
+        company = self._get_company(company_id)
+        client = self._get_client(company)
+
+        def _fetch():
+            return client.change_data_capture(",".join(names), since_text)
+
+        try:
+            result = await self._to_thread_with_retry(_fetch, op="get_changes")
+        except QuickbooksException as e:
+            refusal = qbo_refusal(e)
+            if refusal is not None:
+                raise refusal from e
+            raise
+        if result is None:
+            # make_request returns None when QuickBooks sent a Fault with an
+            # empty Error list: the SDK raised nothing, and nothing is known.
+            raise QboUnavailable(
+                "QuickBooks answered the change query with a fault it did not "
+                "describe, so what changed is unknown; retry."
+            )
+        return _flatten_cdc(result)
 
     # -------------------------------------------------------------------------
     # Preferences

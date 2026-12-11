@@ -48,6 +48,7 @@ __all__ = [
     "string_equals",
     "string_literal",
     "timestamp_bound",
+    "timestamp_literal",
 ]
 
 
@@ -193,15 +194,25 @@ def timestamp_bound(field: str, operator: str, value: datetime) -> str:
     """
     if operator not in DATE_OPERATORS:
         raise QboQueryError(f"Not a date comparison operator: {operator!r}")
+    return f"{_checked_field(field)} {operator} '{timestamp_literal(value, label=field)}'"
+
+
+def timestamp_literal(value: datetime, *, label: str = "timestamp") -> str:
+    """Render an aware ``datetime`` as ``2026-09-18T14:32:07-05:00``.
+
+    The text inside ``timestamp_bound``'s quotes, and the ``changedSince``
+    value ``/api/changes`` hands QuickBooks' CDC call. The SDK's
+    ``qb_datetime_format`` drops the offset, so CDC gets this instead (#33).
+    """
     if not isinstance(value, datetime):
         raise QboQueryError(
-            f"{field} bound must be a datetime, got {type(value).__name__}"
+            f"{label} bound must be a datetime, got {type(value).__name__}"
         )
     offset = value.utcoffset()
     if offset is None:
-        raise QboQueryError(f"{field} bound has no UTC offset: {value!r}")
+        raise QboQueryError(f"{label} bound has no UTC offset: {value!r}")
     if offset % timedelta(minutes=1):
-        raise QboQueryError(f"{field} bound offset is not whole minutes: {offset}")
+        raise QboQueryError(f"{label} bound offset is not whole minutes: {offset}")
     rebuilt = datetime(
         value.year,
         value.month,
@@ -211,7 +222,7 @@ def timestamp_bound(field: str, operator: str, value: datetime) -> str:
         value.second,
         tzinfo=timezone(offset),
     )
-    return f"{_checked_field(field)} {operator} '{rebuilt.isoformat()}'"
+    return rebuilt.isoformat()
 
 
 def all_of(*clauses: str | None) -> str | None:
