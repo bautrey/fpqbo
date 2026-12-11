@@ -358,6 +358,9 @@ def test_since_beyond_the_30_day_window_is_422_and_reaches_no_service(
         assert "30 days" in err["msg"]
         # The rebuild advice: replace (not upsert) and resume from before the read.
         assert "REPLACE" in err["msg"] and "noted time" in err["msg"]
+        assert "active_only=false" in err["msg"]
+        assert "120 seconds" in err["msg"]
+        assert "re-read that entity's list" in err["msg"]
         assert service.calls == []
     else:
         assert len(service.calls) == 1

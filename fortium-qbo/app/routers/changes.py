@@ -45,10 +45,15 @@ WATERMARK_OVERLAP = timedelta(seconds=120)
 CDC_LOOKBACK = timedelta(days=30) - timedelta(minutes=60)
 
 REBUILD_ADVICE = (
-    "Rebuild instead: note the time, re-read every list endpoint in full and "
-    "REPLACE the mirror (a record missing from the full read was deleted; "
-    "upserting would keep it), then resume with `since` set to the noted "
-    "time, so edits made during the re-read come back."
+    "Rebuild instead: note the time less "
+    f"{int(WATERMARK_OVERLAP.total_seconds())} seconds (the same clock-skew "
+    "overlap as the watermark); re-read every list endpoint in full with "
+    "active_only=false, so inactive records are kept, and REPLACE the mirror "
+    "(a record missing from the full read was deleted; upserting would keep "
+    "it); then call this endpoint with `since` set to the noted time. If it "
+    "reports a deletion for an entity, re-read that entity's list in full "
+    "once more: a deletion during an offset-paged read shifts later rows and "
+    "can skip one."
 )
 
 SINCE_DESCRIPTION = (
