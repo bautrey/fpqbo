@@ -102,6 +102,54 @@ def test_create_account_minimal_payload(monkeypatch):
     assert result["Id"] == "9999"
 
 
+def test_create_account_sends_only_the_fields_given(monkeypatch):
+    """The SDK's "" defaults never reach QuickBooks.
+
+    QuickBooks refused every create with 2170 because the SDK sent
+    "AccountSubType": "" (and 2010 for "AcctNum": "" where account numbers
+    are off). A sub-account create with only a ParentRef must also say
+    SubAccount true, not the SDK's false.
+    """
+    import json
+
+    svc = _make_service()
+    monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
+    monkeypatch.setattr(svc, "_get_client", lambda _co: SimpleNamespace())
+    sentinel = _Sentinel()
+    monkeypatch.setattr(
+        qbo_service_module.Account, "save", lambda self, qb=None, request_id=None: sentinel(self), raising=True
+    )
+
+    _run(svc.create_account(1, {
+        "Name": "Doe, Jane - Capital", "AccountType": "Equity",
+        "ParentRef": {"value": "82"},
+    }))
+
+    sent = json.loads(sentinel.captured.to_json())
+    for field in ("AccountSubType", "AcctNum", "Description", "FullyQualifiedName"):
+        assert field not in sent, f"{field} sent as {sent.get(field)!r}"
+    assert sent["AccountType"] == "Equity"
+    assert sent["SubAccount"] is True
+    assert sent["ParentRef"]["value"] == "82"
+
+
+def test_create_account_top_level_sends_no_subaccount(monkeypatch):
+    import json
+
+    svc = _make_service()
+    monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
+    monkeypatch.setattr(svc, "_get_client", lambda _co: SimpleNamespace())
+    sentinel = _Sentinel()
+    monkeypatch.setattr(
+        qbo_service_module.Account, "save", lambda self, qb=None, request_id=None: sentinel(self), raising=True
+    )
+
+    _run(svc.create_account(1, {"Name": "Cash on Hand", "AccountType": "Bank", "AcctNum": "100"}))
+
+    sent = json.loads(sentinel.captured.to_json())
+    assert "SubAccount" not in sent and sent["AcctNum"] == "100"
+
+
 # ---------------------------------------------------------------------------
 # create_item
 # ---------------------------------------------------------------------------
