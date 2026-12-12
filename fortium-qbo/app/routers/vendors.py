@@ -220,9 +220,13 @@ async def patch_vendor(
     value = changes["Vendor1099"]
     if not isinstance(value, bool):
         raise HTTPException(status_code=400, detail="Vendor1099 must be true or false.")
+    # has_body=False: the body was fully checked above and only a bool reaches
+    # the service, so a KeyError/TypeError there is our fault (a malformed QBO
+    # response), never the caller's, and must be the logged 500.
     return await run_qbo_write(
         qbo.set_vendor_1099(company_id, vendor_id, value),
         entity="vendor",
+        has_body=False,
     )
 
 

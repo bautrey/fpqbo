@@ -609,6 +609,19 @@ def test_patch_vendor_refuses_anything_but_a_boolean_vendor1099(body):
     assert called == []
 
 
+@pytest.mark.parametrize("exc", [KeyError("Vendor"), TypeError("NoneType")])
+def test_patch_vendor_malformed_qbo_response_is_500_not_400(exc):
+    """The body is validated before the service runs, so a KeyError/TypeError
+    from it is a bad QuickBooks response, not the caller's payload."""
+    async def _set(*a):
+        raise exc
+
+    resp = _write_client(SimpleNamespace(set_vendor_1099=_set)).patch(
+        "/api/vendors/681?company_id=1", json={"Vendor1099": True}
+    )
+    assert resp.status_code == 500, resp.text
+
+
 def test_patch_vendor_missing_record_is_404():
     async def _set(*a):
         raise QboNotFound("Vendor 681 not found")
