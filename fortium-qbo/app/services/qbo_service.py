@@ -297,7 +297,12 @@ def qbo_refusal(e: QuickbooksException) -> HTTPException | None:
     """
     refusal = _map_refusal(e)
     if refusal is not None:
-        logger.warning("QBO refused (%d): %s", refusal.status_code, e)
+        # Code and message only: e.detail can echo submitted values (a
+        # duplicate name, an account title carrying a person's name).
+        logger.warning(
+            "QBO refused (%d): code %s: %s",
+            refusal.status_code, e.error_code, e.message,
+        )
     return refusal
 
 

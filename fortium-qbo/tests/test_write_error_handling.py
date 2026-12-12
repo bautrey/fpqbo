@@ -94,10 +94,16 @@ def test_refusal_mapped_inside_the_service_is_logged_too(caplog):
 
     from app.services.qbo_service import qbo_refusal
 
+    fault = QuickbooksException(
+        "Object is in use", error_code=6000, detail="Name: Balisteri, Peter - Capital"
+    )
     with caplog.at_level(logging.WARNING, logger="app.services.qbo_service"):
-        mapped = qbo_refusal(QuickbooksException("Object is in use", error_code=6000))
+        mapped = qbo_refusal(fault)
     assert mapped is not None and mapped.status_code == 400
-    assert any("6000" in r.getMessage() for r in caplog.records)
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("6000" in m and "Object is in use" in m for m in lines), lines
+    # The detail can carry submitted values; it stays out of the log.
+    assert not any("Balisteri" in m for m in lines), lines
 
 
 def test_create_refusal_is_logged_once(caplog):
