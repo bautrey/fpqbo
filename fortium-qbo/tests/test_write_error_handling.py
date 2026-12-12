@@ -67,6 +67,23 @@ def test_generic_exception_maps_to_500_and_logs(caplog):
     assert "vendor" in error_records[0].getMessage()
 
 
+def test_quickbooks_refusal_is_logged_with_its_code(caplog):
+    """A refusal QuickBooks sends back as a 4xx leaves a WARNING with its code.
+
+    Talent's first account create got a 400 whose QuickBooks text neither
+    side kept, so the cause had to be guessed.
+    """
+    from quickbooks.exceptions import ValidationException
+
+    refusal = ValidationException("Required param missing", error_code=2020)
+    with caplog.at_level(logging.WARNING, logger="app.routers._qbo_write"):
+        with pytest.raises(HTTPException) as exc:
+            _run(run_qbo_write(_raise(refusal), entity="account"))
+    assert 400 <= exc.value.status_code < 500
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("account" in m and "2020" in m for m in warnings), warnings
+
+
 def test_success_returns_value_unchanged():
     result = _run(run_qbo_write(_return({"Id": "42"}), entity="account"))
     assert result == {"Id": "42"}

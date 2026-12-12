@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from app.exceptions import QboUnavailable
 from app.services.qbo_service import QBOService, _is_transient_qbo_error
 from quickbooks.exceptions import (
     AuthorizationException,
@@ -126,7 +127,7 @@ def test_value_error_raises_immediately_no_retry(monkeypatch):
 
 
 def test_severe_exception_every_time_reraises_after_three_attempts(monkeypatch):
-    """Persistent transient fault: re-raise original exc after 3 attempts."""
+    """Persistent transient fault: 503 chained to the original after 3 attempts (#108)."""
     svc = _make_service()
     exc = SevereException("QB Severe Exception", error_code=10000)
     fn = _AlwaysFail(exc)
@@ -138,10 +139,12 @@ def test_severe_exception_every_time_reraises_after_three_attempts(monkeypatch):
 
     monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
 
-    with pytest.raises(SevereException) as excinfo:
+    with pytest.raises(QboUnavailable) as excinfo:
         _run(svc._to_thread_with_retry(fn, op="get_bills"))
 
-    assert excinfo.value is exc, "must re-raise the original exception, not a wrapper"
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.__cause__ is exc, "the original fault stays chained"
+    assert "get_bills" in excinfo.value.detail and "10000" in excinfo.value.detail
     assert fn.calls == 3, "expected exactly 3 attempts before giving up"
     assert sleeps == [1, 2], "expected backoff after attempts 1 and 2 only"
 

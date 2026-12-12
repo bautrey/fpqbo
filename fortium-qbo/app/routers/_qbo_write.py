@@ -114,6 +114,11 @@ async def run_qbo_write(
     except Exception as e:
         refusal = qbo_refusal(e) if isinstance(e, QuickbooksException) else None
         if refusal is not None:
+            # Logged so the refusal survives on this side too: talent's first
+            # account create got a 400 whose detail neither side kept.
+            logger.warning(
+                "QBO refused %s write (%d): %s", entity, refusal.status_code, e
+            )
             raise refusal from e
         logger.error("QBO write failed for %s: %s", entity, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"QBO API error: {e}") from e

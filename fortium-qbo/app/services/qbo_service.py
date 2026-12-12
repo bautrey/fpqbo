@@ -660,8 +660,11 @@ class QBOService:
         times (1 + 2) on transient faults (see `_is_transient_qbo_error`),
         backing off per QBO_RETRY_BACKOFF_SECONDS. Deterministic faults (auth,
         validation, not-found, ValueError, report 4xx) raise immediately. If
-        retries are exhausted the original exception is re-raised — a
-        persistent QBO outage is never masked as an empty/success result.
+        retries are exhausted it raises QboUnavailable (503), chained to the
+        last fault: a persistent QBO outage is never masked as an
+        empty/success result, and never reported as a 500, which reads as
+        this service being broken and made a caller page support over an
+        Intuit-side blip (#108).
 
         Must NOT be used on mutation/create paths: retrying a non-idempotent
         write could double-post to QBO.
@@ -677,12 +680,15 @@ class QBOService:
                 if attempt == QBO_RETRY_ATTEMPTS:
                     logger.warning(
                         "QBO transient fault on %s: exhausted %d attempts, "
-                        "re-raising: %s",
+                        "answering 503: %s",
                         op,
                         QBO_RETRY_ATTEMPTS,
                         exc,
                     )
-                    raise
+                    raise QboUnavailable(
+                        f"QuickBooks unavailable: {op} failed {QBO_RETRY_ATTEMPTS} "
+                        f"times with a transient fault; retry later. Last: {exc}"
+                    ) from exc
                 # Clamp to the last backoff so bumping QBO_RETRY_ATTEMPTS beyond
                 # the tuple length reuses the final delay instead of IndexError.
                 backoff = QBO_RETRY_BACKOFF_SECONDS[
