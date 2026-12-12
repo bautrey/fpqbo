@@ -812,6 +812,31 @@ def test_update_bill_other_validation_error_raises_400(monkeypatch):
     assert exc_info.value.status_code == 400
 
 
+def test_update_bill_refusal_is_logged_without_detail(monkeypatch, caplog):
+    """A refused bill update leaves a WARNING with the code, not the detail (#108)."""
+    import logging
+
+    from fastapi import HTTPException
+    from quickbooks.exceptions import ValidationException
+
+    from app.routers import bills as bills_router
+
+    async def _fake_update(company_id, bill_id, sparse_payload):
+        raise ValidationException(
+            "Required field missing", error_code=2010, detail="Vendor: Jane Doe"
+        )
+
+    with caplog.at_level(logging.WARNING, logger="app.routers.bills"):
+        with pytest.raises(HTTPException):
+            _run(bills_router.update_bill(
+                bill_id=90458, company_id=1, sparse_payload={"SyncToken": "1"},
+                qbo=SimpleNamespace(update_bill=_fake_update),
+            ))
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("2010" in m for m in lines), lines
+    assert not any("Jane Doe" in m for m in lines), lines
+
+
 def test_update_bill_router_has_post_route():
     from app.routers import bills
 

@@ -153,6 +153,11 @@ async def update_bill(
     except HTTPException:
         raise
     except ValidationException as e:
+        # Mapped here rather than through qbo_refusal, so log it the same
+        # way: code and message, never the detail.
+        logger.warning(
+            "QBO refused bill update: code %s: %s", e.error_code, e.message
+        )
         if getattr(e, "error_code", 0) == 5310:
             raise HTTPException(
                 status_code=409,
