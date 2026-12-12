@@ -1335,6 +1335,23 @@ class QBOService:
                     ref.name = account_data[ref_field].get("name")
                     setattr(acct, ref_field, ref)
 
+            # The SDK's Account() starts with "" in AccountSubType, AcctNum,
+            # Description and FullyQualifiedName, and to_json sends them.
+            # QuickBooks reads "" as a value: an empty AccountSubType is a 2170
+            # ("Either an AccountType or an AccountSubType must be specified")
+            # even when AccountType is set, and an AcctNum in a company without
+            # account numbers is a 2010. Every create through this route failed
+            # that way (talent's first live create, 2026-12-11). Send only what
+            # the caller gave; None is left out of the JSON.
+            for field in (
+                "AccountSubType", "AcctNum", "Description", "FullyQualifiedName",
+            ):
+                if field not in account_data:
+                    setattr(acct, field, None)
+            # SubAccount defaults to False, which contradicts a ParentRef.
+            if "SubAccount" not in account_data:
+                acct.SubAccount = True if account_data.get("ParentRef") else None
+
             return acct
 
         acct = _build()
