@@ -837,6 +837,36 @@ def test_update_bill_refusal_is_logged_without_detail(monkeypatch, caplog):
     assert not any("Jane Doe" in m for m in lines), lines
 
 
+def test_update_bill_bare_sdk_refusal_is_400_and_logs_no_detail(monkeypatch, caplog):
+    """Codes 5000-9999 arrive as the bare QuickbooksException.
+
+    They answer 400 through qbo_refusal, not a 500, and no log line at any
+    level carries the detail (which can echo submitted values).
+    """
+    import logging
+
+    from fastapi import HTTPException
+    from quickbooks.exceptions import QuickbooksException
+
+    from app.routers import bills as bills_router
+
+    async def _fake_update(company_id, bill_id, sparse_payload):
+        raise QuickbooksException(
+            "Duplicate Document Number Error", error_code=6140, detail="DocNumber INV-Jane Doe"
+        )
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HTTPException) as exc_info:
+            _run(bills_router.update_bill(
+                bill_id=90458, company_id=1, sparse_payload={"SyncToken": "1"},
+                qbo=SimpleNamespace(update_bill=_fake_update),
+            ))
+    assert exc_info.value.status_code == 400
+    lines = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("6140" in m for m in lines), lines
+    assert not any("Jane Doe" in m for m in lines), lines
+
+
 def test_update_bill_router_has_post_route():
     from app.routers import bills
 

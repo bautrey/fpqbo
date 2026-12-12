@@ -4,13 +4,13 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
-from quickbooks.exceptions import ValidationException
+from quickbooks.exceptions import QuickbooksException, ValidationException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.dependencies import verify_api_key
 from app.routers._qbo_write import run_qbo_write
-from app.services.qbo_service import QBOService, get_qbo_service
+from app.services.qbo_service import QBOService, get_qbo_service, qbo_refusal
 from app.utils.paging import (
     MAX_RESULTS_DESCRIPTION,
     CHANGED_SINCE_DESCRIPTION,
@@ -164,6 +164,15 @@ async def update_bill(
                 detail=f"SyncToken mismatch: {e.message}. {e.detail}".strip(),
             )
         raise HTTPException(status_code=400, detail=str(e))
+    except QuickbooksException as e:
+        # Codes 5000-9999 arrive as the bare class. qbo_refusal answers and
+        # logs those (code and message only); anything it does not map falls
+        # to the catch-all's 500 as before.
+        refusal = qbo_refusal(e)
+        if refusal is None:
+            logger.error("QBO write failed for bill: %s", e, exc_info=True)
+            raise HTTPException(status_code=500, detail=f"QBO API error: {e}") from e
+        raise refusal from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except (KeyError, TypeError) as e:
