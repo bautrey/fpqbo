@@ -289,6 +289,24 @@ ACTIVE_ANY_CLAUSE = "Active IN (true, false)"
 
 
 def qbo_refusal(e: QuickbooksException) -> HTTPException | None:
+    """`_map_refusal`, logging each refusal at WARNING.
+
+    Every site that answers a refusal calls this, so the log line lives here:
+    Talent's first account create got a 400 whose QuickBooks text neither
+    side kept. Code and message only, never the payload.
+    """
+    refusal = _map_refusal(e)
+    if refusal is not None:
+        # Code and message only: e.detail can echo submitted values (a
+        # duplicate name, an account title carrying a person's name).
+        logger.warning(
+            "QBO refused (%d): code %s: %s",
+            refusal.status_code, e.error_code, e.message,
+        )
+    return refusal
+
+
+def _map_refusal(e: QuickbooksException) -> HTTPException | None:
     """Map a QBO business-rule refusal to the caller's HTTP error, else None.
 
     The SDK raises the bare QuickbooksException for codes 5000-9999 and
@@ -342,7 +360,9 @@ async def _save_new(save: Callable[[], Any], label: str) -> dict[str, Any]:
     try:
         return await asyncio.to_thread(_save_and_convert)
     except QuickbooksException as e:
-        if type(e) is not QuickbooksException or qbo_refusal(e) is not None:
+        # _map_refusal, not qbo_refusal: this only decides whether to pass the
+        # fault on; run_qbo_write answers it and logs it once.
+        if type(e) is not QuickbooksException or _map_refusal(e) is not None:
             raise
         cause = e
     except Exception as e:
@@ -660,8 +680,11 @@ class QBOService:
         times (1 + 2) on transient faults (see `_is_transient_qbo_error`),
         backing off per QBO_RETRY_BACKOFF_SECONDS. Deterministic faults (auth,
         validation, not-found, ValueError, report 4xx) raise immediately. If
-        retries are exhausted the original exception is re-raised — a
-        persistent QBO outage is never masked as an empty/success result.
+        retries are exhausted it raises QboUnavailable (503), chained to the
+        last fault: a persistent QBO outage is never masked as an
+        empty/success result, and never reported as a 500, which reads as
+        this service being broken and made a caller page support over an
+        Intuit-side blip (#108).
 
         Must NOT be used on mutation/create paths: retrying a non-idempotent
         write could double-post to QBO.
@@ -677,12 +700,15 @@ class QBOService:
                 if attempt == QBO_RETRY_ATTEMPTS:
                     logger.warning(
                         "QBO transient fault on %s: exhausted %d attempts, "
-                        "re-raising: %s",
+                        "answering 503: %s",
                         op,
                         QBO_RETRY_ATTEMPTS,
                         exc,
                     )
-                    raise
+                    raise QboUnavailable(
+                        f"QuickBooks unavailable: {op} failed {QBO_RETRY_ATTEMPTS} "
+                        f"times with a transient fault; retry later. Last: {exc}"
+                    ) from exc
                 # Clamp to the last backoff so bumping QBO_RETRY_ATTEMPTS beyond
                 # the tuple length reuses the final delay instead of IndexError.
                 backoff = QBO_RETRY_BACKOFF_SECONDS[
