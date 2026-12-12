@@ -172,6 +172,13 @@ async def update_bill(
         if refusal is None:
             logger.error("QBO write failed for bill: %s", e, exc_info=True)
             raise HTTPException(status_code=500, detail=f"QBO API error: {e}") from e
+        if e.error_code == 5310:
+            # 5310 is above 4999, so it lands here, not in the branch above;
+            # it is the documented 409.
+            raise HTTPException(
+                status_code=409,
+                detail=f"SyncToken mismatch: {e.message}. {e.detail}".strip(),
+            ) from e
         raise refusal from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
