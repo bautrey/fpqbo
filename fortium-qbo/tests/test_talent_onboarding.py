@@ -535,3 +535,85 @@ def test_a_read_only_key_is_refused_by_the_existing_write_gate(path, method, tar
     )
     assert resp.status_code == 403
     assert "read-only" in resp.json()["detail"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 4. PATCH /api/vendors/{id}: Vendor1099 (Talent adopts only 1099 vendors)
+# ---------------------------------------------------------------------------
+
+
+def _vendor_1099_record(v1099):
+    v = qbo_service_module.Vendor()
+    v.Id = "681"
+    v.SyncToken = "5"
+    v.Vendor1099 = v1099
+    return v
+
+
+def test_set_vendor_1099_sends_a_sparse_body_with_only_that_field(monkeypatch):
+    svc, client = _service(monkeypatch)
+    seen = _stub_get(monkeypatch, "Vendor", _vendor_1099_record(False))
+    posts = []
+
+    def _post(url, body, params=None, request_id=None, **kw):
+        posts.append((url, json.loads(body), params))
+        return {"Vendor": {"Id": "681", "SyncToken": "6", "Vendor1099": True}}
+
+    client.post = _post
+    result = asyncio.run(svc.set_vendor_1099(1, 681, True))
+
+    assert seen["ids"] == [681]
+    assert posts == [(
+        "https://qbo.test/v3/company/r1/vendor",
+        {"Id": "681", "SyncToken": "5", "sparse": True, "Vendor1099": True},
+        {"operation": "update"},
+    )]
+    assert result["Vendor1099"] is True
+
+
+def test_set_vendor_1099_already_set_makes_no_write(monkeypatch):
+    svc, client = _service(monkeypatch)
+    _stub_get(monkeypatch, "Vendor", _vendor_1099_record(True))
+    client.post = lambda *a, **k: pytest.fail("wrote when Vendor1099 was already true")
+    assert asyncio.run(svc.set_vendor_1099(1, 681, True))["Vendor1099"] is True
+
+
+def test_patch_vendor_route_calls_service():
+    seen = {}
+
+    async def _set(company_id, vendor_id, value):
+        seen.update(company_id=company_id, vendor_id=vendor_id, value=value)
+        return {"Id": "681", "Vendor1099": value}
+
+    resp = _write_client(SimpleNamespace(set_vendor_1099=_set)).patch(
+        "/api/vendors/681?company_id=1", json={"Vendor1099": True}
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen == {"company_id": 1, "vendor_id": 681, "value": True}
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"DisplayName": "x"}, {"Vendor1099": True, "Active": False},
+    {"Vendor1099": "true"}, {"Vendor1099": 1},
+])
+def test_patch_vendor_refuses_anything_but_a_boolean_vendor1099(body):
+    called = []
+
+    async def _set(*a):
+        called.append(a)
+
+    resp = _write_client(SimpleNamespace(set_vendor_1099=_set)).patch(
+        "/api/vendors/681?company_id=1", json=body
+    )
+    assert resp.status_code == 400, resp.text
+    assert called == []
+
+
+def test_patch_vendor_missing_record_is_404():
+    async def _set(*a):
+        raise QboNotFound("Vendor 681 not found")
+
+    resp = _write_client(SimpleNamespace(set_vendor_1099=_set)).patch(
+        "/api/vendors/681?company_id=1", json={"Vendor1099": True}
+    )
+    assert resp.status_code == 404

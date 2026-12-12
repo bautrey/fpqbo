@@ -1627,7 +1627,22 @@ class QBOService:
         *,
         label: str,
     ) -> dict[str, Any]:
-        """Sparse-update `Active` on a Vendor or Account, a no-op if already there.
+        """Sparse-update `Active` on a Vendor or Account, a no-op if already there."""
+        return await self._set_field(
+            entity, company_id, entity_id, "Active", active, label=label
+        )
+
+    async def _set_field(
+        self,
+        entity,
+        company_id: int,
+        entity_id: int,
+        field: str,
+        value: Any,
+        *,
+        label: str,
+    ) -> dict[str, Any]:
+        """Sparse-update one field on a QBO record, a no-op if already there.
 
         No requestid: QBO replays the first answer for a repeated id, so a
         deactivate then activate sent under one id would leave the record
@@ -1646,9 +1661,10 @@ class QBOService:
         company = self._get_company(company_id)
         client = self._get_client(company)
         record = await self._fetch_by_id(
-            entity, entity_id, client=client, op=f"set_{label.lower()}_active", label=label
+            entity, entity_id, client=client,
+            op=f"set_{label.lower()}_{field.lower()}", label=label,
         )
-        if record.Active == active:
+        if getattr(record, field, None) == value:
             return record.to_dict()
 
         def _update():
@@ -1657,12 +1673,12 @@ class QBOService:
                 "Id": str(record.Id),
                 "SyncToken": str(record.SyncToken),
                 "sparse": True,
-                "Active": active,
+                field: value,
             }
             response = client.post(url, _json.dumps(payload), params={"operation": "update"})
             return entity.from_json(response[label])
 
-        logger.info(f"Setting {label} {entity_id} Active={active} for company {company.code}")
+        logger.info(f"Setting {label} {entity_id} {field}={value} for company {company.code}")
         try:
             result = await asyncio.to_thread(_update)
         except QuickbooksException as e:
@@ -1676,6 +1692,14 @@ class QBOService:
         self, company_id: int, vendor_id: int, active: bool
     ) -> dict[str, Any]:
         return await self._set_active(Vendor, company_id, vendor_id, active, label="Vendor")
+
+    async def set_vendor_1099(
+        self, company_id: int, vendor_id: int, vendor_1099: bool
+    ) -> dict[str, Any]:
+        """Set a vendor's Vendor1099 flag (Talent adopts only 1099 vendors)."""
+        return await self._set_field(
+            Vendor, company_id, vendor_id, "Vendor1099", vendor_1099, label="Vendor"
+        )
 
     async def set_account_active(
         self, company_id: int, account_id: int, active: bool

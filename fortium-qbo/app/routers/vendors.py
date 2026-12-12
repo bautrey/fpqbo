@@ -194,6 +194,38 @@ async def deactivate_vendor(
     )
 
 
+_PATCHABLE_VENDOR_FIELDS = {"Vendor1099": bool}
+
+
+@router.patch("/{vendor_id}", response_model=dict[str, Any])
+async def patch_vendor(
+    vendor_id: int,
+    company_id: int = Query(..., description="QBO company ID"),
+    changes: dict[str, Any] = Body(..., description='e.g. {"Vendor1099": true}'),
+    qbo: QBOService = Depends(_get_service),
+) -> dict[str, Any]:
+    """Sparse-update a vendor. Today only `Vendor1099` (a boolean) is accepted.
+
+    Returns the vendor unchanged if it already has that value. 409 on a
+    SyncToken conflict (retry), 400 when QuickBooks refuses, 404 when no
+    vendor has that id in this company. Any other field is a 400, so a caller
+    never believes a change was made that was not.
+    """
+    unknown = sorted(set(changes) - set(_PATCHABLE_VENDOR_FIELDS))
+    if unknown or not changes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Only {sorted(_PATCHABLE_VENDOR_FIELDS)} can be patched; got {sorted(changes)}.",
+        )
+    value = changes["Vendor1099"]
+    if not isinstance(value, bool):
+        raise HTTPException(status_code=400, detail="Vendor1099 must be true or false.")
+    return await run_qbo_write(
+        qbo.set_vendor_1099(company_id, vendor_id, value),
+        entity="vendor",
+    )
+
+
 @router.get("/{vendor_id}", response_model=dict[str, Any])
 async def get_vendor(
     vendor_id: int,
