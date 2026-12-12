@@ -289,6 +289,19 @@ ACTIVE_ANY_CLAUSE = "Active IN (true, false)"
 
 
 def qbo_refusal(e: QuickbooksException) -> HTTPException | None:
+    """`_map_refusal`, logging each refusal at WARNING.
+
+    Every site that answers a refusal calls this, so the log line lives here:
+    Talent's first account create got a 400 whose QuickBooks text neither
+    side kept. Code and message only, never the payload.
+    """
+    refusal = _map_refusal(e)
+    if refusal is not None:
+        logger.warning("QBO refused (%d): %s", refusal.status_code, e)
+    return refusal
+
+
+def _map_refusal(e: QuickbooksException) -> HTTPException | None:
     """Map a QBO business-rule refusal to the caller's HTTP error, else None.
 
     The SDK raises the bare QuickbooksException for codes 5000-9999 and
@@ -342,7 +355,9 @@ async def _save_new(save: Callable[[], Any], label: str) -> dict[str, Any]:
     try:
         return await asyncio.to_thread(_save_and_convert)
     except QuickbooksException as e:
-        if type(e) is not QuickbooksException or qbo_refusal(e) is not None:
+        # _map_refusal, not qbo_refusal: this only decides whether to pass the
+        # fault on; run_qbo_write answers it and logs it once.
+        if type(e) is not QuickbooksException or _map_refusal(e) is not None:
             raise
         cause = e
     except Exception as e:
