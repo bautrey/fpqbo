@@ -509,7 +509,7 @@ def build_invoice_payload(data: Any) -> dict[str, Any]:
                 not isinstance(field, dict)
                 or not field.get("DefinitionId")
                 or not set(field) <= {"DefinitionId", "Name", "Type", "StringValue"}
-                or not isinstance(field.get("StringValue", ""), str)
+                or not isinstance(field.get("StringValue"), str)
             ):
                 raise QboBadPayload(
                     f"CustomField[{n}] must be {{DefinitionId, StringValue[, Name, Type]}}"

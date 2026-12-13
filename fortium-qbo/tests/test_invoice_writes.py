@@ -107,6 +107,7 @@ def test_ref_ids_are_sent_as_strings():
         ({**MAKE_BODY, "BillEmail": "a@b.c"}, "BillEmail must be"),
         ({**MAKE_BODY, "CustomerMemo": "hi"}, "CustomerMemo must be"),
         ({**MAKE_BODY, "CustomField": [{"StringValue": "x"}]}, "CustomField[0] must be"),
+        ({**MAKE_BODY, "CustomField": [{"DefinitionId": "3"}]}, "CustomField[0] must be"),
         ({**MAKE_BODY, "Line": [{"DetailType": "GroupLineDetail"}]}, "DetailType must be"),
         ({**MAKE_BODY, "Line": [{"DetailType": "SalesItemLineDetail", "Amount": 1,
                                  "SalesItemLineDetail": {}}]}, "ItemRef is required"),
