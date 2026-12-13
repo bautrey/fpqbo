@@ -11,6 +11,7 @@ from intuitlib.client import AuthClient
 from intuitlib.enums import Scopes
 from quickbooks import QuickBooks
 from quickbooks.exceptions import (
+    GeneralException,
     ObjectNotFoundException,
     QuickbooksException,
     SevereException,
@@ -288,6 +289,12 @@ RECONNECT_REQUIRED_STATUSES = frozenset({"disconnected"})
 ACTIVE_ANY_CLAUSE = "Active IN (true, false)"
 
 
+# GeneralException codes that QuickBooks has used to refuse a request body.
+# 700 "Parent Reference Invalid ... Select a category." (sandbox 5, 2026-12-13,
+# a sub-item under a Service item). Add a code here only with such evidence.
+GENERAL_REFUSAL_CODES = frozenset({700})
+
+
 def qbo_refusal(e: QuickbooksException) -> HTTPException | None:
     """`_map_refusal`, logging each refusal at WARNING.
 
@@ -312,11 +319,18 @@ def _map_refusal(e: QuickbooksException) -> HTTPException | None:
     The SDK raises the bare QuickbooksException for codes 5000-9999 and
     ValidationException for 2000-4999. Both are the caller's request being
     refused, so they are 4xx: 5010 (stale SyncToken) is 409, 3001 (throttle) is
-    503, anything else is 400. The SDK's other subclasses (auth, severe,
-    unsupported, general, not found) are not the caller's fault: None, so the
-    caller keeps its own handling. Exact types, not isinstance, so those
-    subclasses are never swept in.
+    503, anything else is 400. GeneralException (600-1999 other than 610) is
+    400 only for the codes in GENERAL_REFUSAL_CODES, each seen refusing a
+    request body; the rest of that range is not known to be the caller's fault
+    and keeps its 500 (#120). The SDK's other subclasses (auth, severe,
+    unsupported, not found) are not the caller's fault: None, so the caller
+    keeps its own handling. Exact types, not isinstance, so those subclasses
+    are never swept in.
     """
+    if type(e) is GeneralException:
+        if e.error_code in GENERAL_REFUSAL_CODES:
+            return HTTPException(status_code=400, detail=f"QBO refused: {e}")
+        return None
     if type(e) not in (QuickbooksException, ValidationException):
         return None
     # Only a Fault QBO actually returned (handle_exceptions, codes 2000-9999)
