@@ -1996,6 +1996,11 @@ class QBOService:
         reads TotalAmt 0, Balance 0, three lines of Amount 0, and PrivateNote
         "Voided", which QuickBooks writes itself. A $0 invoice that was never
         voided has no such note, so the zero alone is not the marker.
+
+        Measured 2026-12-13 across all 10,939 FOR-138 invoices: every one of
+        the 76 voided invoices (2015 to 2026) has a PrivateNote that starts
+        with "Voided", either bare or "Voided - <reason>", and all its lines
+        at 0. None has the marker anywhere else in the note.
         """
         if float(invoice.TotalAmt or 0) != 0:
             return False
