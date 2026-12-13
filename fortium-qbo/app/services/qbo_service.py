@@ -374,6 +374,153 @@ async def _save_new(save: Callable[[], Any], label: str) -> dict[str, Any]:
     ) from cause
 
 
+INVOICE_EMAIL_STATUSES = ("NotSet", "NeedToSend", "EmailSent")
+
+_INVOICE_SCALARS = {
+    "TxnDate": str, "DueDate": str, "DocNumber": str, "PrivateNote": str,
+    "GlobalTaxCalculation": str, "EmailStatus": str,
+    "ExchangeRate": (int, float),
+    "AllowOnlineACHPayment": bool, "AllowOnlineCreditCardPayment": bool,
+}
+_INVOICE_REFS = ("CustomerRef", "SalesTermRef", "ClassRef", "DepartmentRef", "CurrencyRef")
+_SALES_LINE_DETAIL = {
+    "ItemRef": "ref", "ClassRef": "ref", "TaxCodeRef": "ref",
+    "Qty": (int, float), "UnitPrice": (int, float), "ServiceDate": str,
+}
+
+
+def _invoice_ref(value: Any, where: str) -> dict[str, str]:
+    if not isinstance(value, dict) or value.get("value") in (None, ""):
+        raise QboBadPayload(f'{where} must be {{"value": "<id>"}}')
+    unknown = sorted(set(value) - {"value", "name"})
+    if unknown:
+        raise QboBadPayload(f"{where} fields not accepted: {', '.join(unknown)}")
+    ref = {"value": str(value["value"])}
+    if value.get("name") is not None:
+        ref["name"] = str(value["name"])
+    return ref
+
+
+def _invoice_line(line: Any, n: int) -> dict[str, Any]:
+    where = f"Line[{n}]"
+    if not isinstance(line, dict):
+        raise QboBadPayload(f"{where} must be an object")
+    kind = line.get("DetailType")
+    detail_key = {
+        "SalesItemLineDetail": "SalesItemLineDetail",
+        "DescriptionOnly": "DescriptionLineDetail",
+    }.get(kind)
+    if detail_key is None:
+        raise QboBadPayload(f"{where}.DetailType must be SalesItemLineDetail or DescriptionOnly")
+    unknown = sorted(set(line) - {"DetailType", "Amount", "Description", detail_key})
+    if unknown:
+        raise QboBadPayload(f"{where} fields not accepted: {', '.join(unknown)}")
+    out: dict[str, Any] = {"DetailType": kind}
+    if "Description" in line:
+        if not isinstance(line["Description"], str):
+            raise QboBadPayload(f"{where}.Description must be a string")
+        out["Description"] = line["Description"]
+    if kind == "DescriptionOnly":
+        if "Amount" in line or line.get(detail_key):
+            raise QboBadPayload(f"{where}: a DescriptionOnly line carries only Description")
+        out[detail_key] = {}
+        return out
+    amount = line.get("Amount")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        raise QboBadPayload(f"{where}.Amount must be a number")
+    out["Amount"] = amount
+    detail = line.get(detail_key)
+    if not isinstance(detail, dict) or not detail.get("ItemRef"):
+        raise QboBadPayload(f"{where}.SalesItemLineDetail.ItemRef is required")
+    unknown = sorted(set(detail) - set(_SALES_LINE_DETAIL))
+    if unknown:
+        raise QboBadPayload(f"{where}.SalesItemLineDetail fields not accepted: {', '.join(unknown)}")
+    built: dict[str, Any] = {}
+    for key, kind_of in _SALES_LINE_DETAIL.items():
+        if key not in detail:
+            continue
+        value = detail[key]
+        if kind_of == "ref":
+            built[key] = _invoice_ref(value, f"{where}.SalesItemLineDetail.{key}")
+        elif isinstance(value, bool) or not isinstance(value, kind_of):
+            raise QboBadPayload(f"{where}.SalesItemLineDetail.{key} has the wrong type")
+        else:
+            built[key] = value
+    out[detail_key] = built
+    return out
+
+
+def build_invoice_payload(data: Any) -> dict[str, Any]:
+    """The JSON QuickBooks receives for an invoice create, or QboBadPayload.
+
+    Closed field list, checked before anything is sent: an unknown key is
+    refused rather than dropped, so a misspelling never becomes a 201 on an
+    invoice missing what the caller meant to set. `Id` and `SyncToken` are
+    refused because they would make a create into an update. Covers every
+    field Make 564801 sets (modules 37 and 80) plus DocNumber, PrivateNote,
+    ClassRef, DepartmentRef, CurrencyRef, ExchangeRate, GlobalTaxCalculation
+    and EmailStatus. Only what the caller gave is sent.
+    """
+    if not isinstance(data, dict):
+        raise QboBadPayload("Invoice body must be an object")
+    accepted = set(_INVOICE_SCALARS) | set(_INVOICE_REFS) | {
+        "BillEmail", "CustomerMemo", "CustomField", "Line",
+    }
+    unknown = sorted(set(data) - accepted)
+    if unknown:
+        raise QboBadPayload(f"Invoice fields not accepted: {', '.join(unknown)}")
+    missing = [f for f in ("CustomerRef", "Line") if not data.get(f)]
+    if missing:
+        raise QboBadPayload(f"Invoice requires: {', '.join(missing)}")
+    if not isinstance(data["Line"], list):
+        raise QboBadPayload("Line must be a list")
+
+    payload: dict[str, Any] = {}
+    for key, kind_of in _INVOICE_SCALARS.items():
+        if key not in data:
+            continue
+        value = data[key]
+        if (kind_of is not bool and isinstance(value, bool)) or not isinstance(value, kind_of):
+            raise QboBadPayload(f"{key} has the wrong type")
+        payload[key] = value
+    if "EmailStatus" in payload and payload["EmailStatus"] not in INVOICE_EMAIL_STATUSES:
+        raise QboBadPayload(f"EmailStatus must be one of {', '.join(INVOICE_EMAIL_STATUSES)}")
+    for key in _INVOICE_REFS:
+        if key in data:
+            payload[key] = _invoice_ref(data[key], key)
+
+    if "BillEmail" in data:
+        email = data["BillEmail"]
+        if not isinstance(email, dict) or set(email) != {"Address"} or not isinstance(email["Address"], str):
+            raise QboBadPayload('BillEmail must be {"Address": "<email>"}')
+        payload["BillEmail"] = {"Address": email["Address"]}
+    if "CustomerMemo" in data:
+        memo = data["CustomerMemo"]
+        if not isinstance(memo, dict) or set(memo) != {"value"} or not isinstance(memo["value"], str):
+            raise QboBadPayload('CustomerMemo must be {"value": "<text>"}')
+        payload["CustomerMemo"] = {"value": memo["value"]}
+    if "CustomField" in data:
+        fields = data["CustomField"]
+        if not isinstance(fields, list):
+            raise QboBadPayload("CustomField must be a list")
+        built = []
+        for n, field in enumerate(fields):
+            if (
+                not isinstance(field, dict)
+                or not field.get("DefinitionId")
+                or not set(field) <= {"DefinitionId", "Name", "Type", "StringValue"}
+                or not isinstance(field.get("StringValue"), str)
+            ):
+                raise QboBadPayload(
+                    f"CustomField[{n}] must be {{DefinitionId, StringValue[, Name, Type]}}"
+                )
+            built.append({"Type": "StringType", **{k: str(v) for k, v in field.items()}})
+        payload["CustomField"] = built
+
+    payload["Line"] = [_invoice_line(line, n) for n, line in enumerate(data["Line"])]
+    return payload
+
+
 def _active_clause(active_only: bool) -> str:
     """Build the Active portion of a QBO query.
 
@@ -1785,6 +1932,121 @@ class QBOService:
 
         result = await asyncio.to_thread(_delete)
         return result.to_dict() if hasattr(result, 'to_dict') else {"Id": str(invoice_id), "status": "Deleted"}
+
+    async def create_invoice(
+        self, company_id: int, invoice_data: dict[str, Any],
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create an Invoice in QBO from exactly the fields the caller gave.
+
+        Sent as a plain dict, never through `Invoice()`: the SDK object starts
+        with TotalAmt "", GlobalTaxCalculation "TaxExcluded", ExchangeRate 1,
+        AllowIPNPayment true and empty dates, and to_json sends them all (the
+        #112 class). See `build_invoice_payload` for the accepted fields.
+
+        Raises:
+            QboBadPayload: the body failed `build_invoice_payload`; nothing
+                was sent to QBO.
+        """
+        import json as _json
+
+        payload = build_invoice_payload(invoice_data)
+        company = self._get_company(company_id)
+        client = self._get_client(company)
+
+        def _create():
+            response = client.create_object(
+                "Invoice", _json.dumps(payload), request_id=request_id
+            )
+            return Invoice.from_json(response["Invoice"])
+
+        return await _save_new(_create, "invoice")
+
+    async def set_invoice_email_status(
+        self, company_id: int, invoice_id: int, email_status: str
+    ) -> dict[str, Any]:
+        """Set EmailStatus on an invoice (sparse update), a no-op if already set.
+
+        Replaces Make 564800 module 46, which marks an invoice EmailSent after
+        PartnerConnect emails it through Postmark rather than QBO's send.
+        """
+        return await self._set_field(
+            Invoice, company_id, invoice_id, "EmailStatus", email_status,
+            label="Invoice",
+        )
+
+    async def get_invoice_pdf(self, company_id: int, invoice_id: int) -> bytes:
+        """Download QuickBooks' PDF of an invoice. A read, so it retries."""
+        company = self._get_company(company_id)
+        client = self._get_client(company)
+
+        def _download():
+            return client.download_pdf("Invoice", invoice_id)
+
+        try:
+            return await self._to_thread_with_retry(_download, op="get_invoice_pdf")
+        except ObjectNotFoundException as exc:
+            raise QboNotFound(f"Invoice {invoice_id} not found") from exc
+
+    @staticmethod
+    def _is_voided_invoice(invoice) -> bool:
+        """A voided invoice totals 0, keeps its lines at 0, and is marked.
+
+        Unlike a voided payment it keeps its lines: FOR-138 invoice 81272
+        reads TotalAmt 0, Balance 0, three lines of Amount 0, and PrivateNote
+        "Voided", which QuickBooks writes itself. A $0 invoice that was never
+        voided has no such note, so the zero alone is not the marker.
+
+        Measured 2026-12-13 across all 10,939 FOR-138 invoices: every one of
+        the 76 voided invoices (2015 to 2026) has a PrivateNote that starts
+        with "Voided", either bare or "Voided - <reason>", and all its lines
+        at 0. None has the marker anywhere else in the note.
+        """
+        if float(invoice.TotalAmt or 0) != 0:
+            return False
+        if any(float(getattr(line, "Amount", 0) or 0) != 0 for line in invoice.Line or []):
+            return False
+        return (invoice.PrivateNote or "").startswith("Voided")
+
+    async def void_invoice(
+        self, company_id: int, invoice_id: int
+    ) -> dict[str, Any]:
+        """Void an invoice in QBO. QuickBooks keeps the record at zero.
+
+        Same shape as `void_payment`: the void fires once with no retry, an
+        invoice already voided is a no-op, and only the first fetch maps a
+        610 to 404, so a 610 after the void is never reported as not found.
+
+        Returns:
+            The Invoice as a dict after the re-read, plus `already_voided`.
+        """
+        company = self._get_company(company_id)
+        client = self._get_client(company)
+
+        def _fetch():
+            return Invoice.get(invoice_id, qb=client)
+
+        try:
+            existing = await asyncio.to_thread(_fetch)
+        except ObjectNotFoundException as exc:
+            raise QboNotFound(f"Invoice {invoice_id} not found") from exc
+
+        if self._is_voided_invoice(existing):
+            result = existing.to_dict()
+            result["already_voided"] = True
+            return result
+
+        def _void():
+            existing.void(qb=client)
+            # Re-read: QBO answers the void with a sparse object.
+            return Invoice.get(invoice_id, qb=client)
+
+        # asyncio.to_thread, not _to_thread_with_retry: a retried void after
+        # QBO applied it fails as a re-void and reports 500 on correct books.
+        voided = await asyncio.to_thread(_void)
+        result = voided.to_dict()
+        result["already_voided"] = False
+        return result
 
     async def update_bill(
         self, company_id: int, bill_id: str, sparse_payload: dict[str, Any]
