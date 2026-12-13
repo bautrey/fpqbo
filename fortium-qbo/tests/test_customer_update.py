@@ -117,6 +117,15 @@ def test_one_changed_address_line_is_a_write(monkeypatch):
     assert posts[0]["BillAddr"]["PostalCode"] == "78702"
 
 
+def test_an_address_line_left_out_is_a_write_that_clears_it(monkeypatch):
+    """A nested object replaces QuickBooks' copy whole, so dropping Line2 is a change."""
+    svc, client, _ = _service(monkeypatch, _customer(BillAddr={**ADDR, "Line2": "Suite 5", "Id": "9"}))
+    posts = []
+    client.post = lambda url, body, **k: posts.append(json.loads(body)) or {"Customer": {"Id": "58"}}
+    asyncio.run(svc.update_customer(1, 58, {"BillAddr": ADDR}))
+    assert len(posts) == 1 and "Line2" not in posts[0]["BillAddr"]
+
+
 def test_a_refused_body_costs_no_quickbooks_call(monkeypatch):
     svc, client, seen = _service(monkeypatch, _customer())
     client.post = lambda *a, **k: pytest.fail("wrote a refused body")

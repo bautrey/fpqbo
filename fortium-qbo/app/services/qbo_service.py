@@ -1886,11 +1886,14 @@ class QBOService:
         *,
         label: str,
         op: str,
+        nested_keys: dict[str, tuple[str, ...]] | None = None,
     ) -> dict[str, Any]:
         """Sparse-update several fields at once; see `_set_field` for the rules.
 
         A no-op when every field already holds the value asked for. A nested
-        object counts as already there when each key sent matches.
+        object replaces QuickBooks' copy whole, so it counts as already there
+        only when every key in `nested_keys[field]` matches, a key left out
+        matching only an empty stored one. Without `nested_keys`, the keys sent.
         """
         import json as _json
 
@@ -1902,7 +1905,10 @@ class QBOService:
         def _holds(key: str, value: Any) -> bool:
             have = current.get(key)
             if isinstance(value, dict):
-                return isinstance(have, dict) and all(have.get(k) == v for k, v in value.items())
+                keys = (nested_keys or {}).get(key, tuple(value))
+                return isinstance(have, dict) and all(
+                    (have.get(k) or None) == (value.get(k) or None) for k in keys
+                )
             return have == value
 
         if all(_holds(k, v) for k, v in fields.items()):
@@ -1960,6 +1966,7 @@ class QBOService:
         return await self._sparse_update(
             Customer, company_id, customer_id, fields,
             label="Customer", op="update_customer",
+            nested_keys=_CUSTOMER_PATCH_OBJECTS,
         )
 
     async def get_bills(
