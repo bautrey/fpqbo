@@ -140,6 +140,10 @@ All `/api/*` endpoints require `X-API-Key` header.
 | POST | `/api/journal-entries/{id}/void` | Void a journal entry |
 | DELETE | `/api/bills/{bill_id}` | Delete a bill |
 | DELETE | `/api/invoices/{invoice_id}` | Delete an invoice |
+| POST | `/api/invoices/` | Create an invoice (closed field list; only given fields are sent; `Request-Id` honored) |
+| PATCH | `/api/invoices/{id}` | Set `EmailStatus` (`NotSet`/`NeedToSend`/`EmailSent`); no-op if already set |
+| GET | `/api/invoices/{id}/pdf` | Invoice PDF (`application/pdf`) |
+| POST | `/api/invoices/{id}/void` | Void an invoice (idempotent; returns `already_voided`) |
 
 **`Request-Id`:** the vendor, account and vendor-credit creates take an optional `Request-Id` header (1 to 50 characters of `A-Za-z0-9_-`, else 400 before any QBO call). It goes to QBO as `requestid`, and a repeat of the same id returns the original result instead of creating a second record. Use a fresh id per operation. The activate/deactivate routes don't take one: QBO would replay an earlier answer, and they're already idempotent.
 

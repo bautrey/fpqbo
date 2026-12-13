@@ -3,12 +3,13 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.dependencies import verify_api_key
-from app.services.qbo_service import QBOService, get_qbo_service
+from app.routers._qbo_write import request_id_header, run_qbo_write
+from app.services.qbo_service import INVOICE_EMAIL_STATUSES, QBOService, get_qbo_service
 from app.utils.paging import (
     MAX_RESULTS_DESCRIPTION,
     CHANGED_SINCE_DESCRIPTION,
@@ -109,6 +110,140 @@ async def delete_invoice(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"QBO API error: {e}")
+
+
+@router.post("/", response_model=dict[str, Any], status_code=201)
+async def create_invoice(
+    company_id: int = Query(..., description="QBO company ID"),
+    invoice_data: dict[str, Any] = Body(..., description="Invoice data"),
+    request_id: str | None = Depends(request_id_header),
+    qbo: QBOService = Depends(_get_service),
+) -> dict[str, Any]:
+    """Create an invoice. Only the fields given are sent to QuickBooks.
+
+    `CustomerRef` and `Line` are required. Lines are `SalesItemLineDetail`
+    (Amount, Description, SalesItemLineDetail: ItemRef required, Qty,
+    UnitPrice, ServiceDate, ClassRef, TaxCodeRef) or `DescriptionOnly`
+    (Description only). Header fields: TxnDate, DueDate, DocNumber (omit and
+    QuickBooks numbers it), SalesTermRef, BillEmail, CustomerMemo,
+    CustomField, PrivateNote, ClassRef, DepartmentRef, CurrencyRef,
+    ExchangeRate, GlobalTaxCalculation, EmailStatus, AllowOnlineACHPayment,
+    AllowOnlineCreditCardPayment. Any other key, `Id` and `SyncToken`
+    included, is a 400 with nothing sent. Send `Request-Id` to make a retry
+    safe: QuickBooks answers a repeated id with the first invoice.
+
+    Example body:
+    {
+        "CustomerRef": {"value": "58"},
+        "TxnDate": "2026-12-01",
+        "DueDate": "2026-12-31",
+        "SalesTermRef": {"value": "3"},
+        "BillEmail": {"Address": "invoices@example.com"},
+        "CustomField": [{"DefinitionId": "3", "StringValue": "PO-1234"}],
+        "AllowOnlineACHPayment": true,
+        "Line": [
+            {
+                "DetailType": "SalesItemLineDetail",
+                "Amount": 12500.00,
+                "Description": "Services for November",
+                "SalesItemLineDetail": {
+                    "ItemRef": {"value": "20"},
+                    "Qty": 1,
+                    "UnitPrice": 12500.00,
+                    "ServiceDate": "2026-11-30"
+                }
+            }
+        ]
+    }
+    """
+    return await run_qbo_write(
+        qbo.create_invoice(company_id, invoice_data, request_id=request_id),
+        entity="invoice",
+    )
+
+
+_PATCHABLE_INVOICE_FIELDS = ("EmailStatus",)
+
+
+@router.patch("/{invoice_id}", response_model=dict[str, Any])
+async def patch_invoice(
+    invoice_id: int,
+    company_id: int = Query(..., description="QBO company ID"),
+    changes: dict[str, Any] = Body(..., description='e.g. {"EmailStatus": "EmailSent"}'),
+    qbo: QBOService = Depends(_get_service),
+) -> dict[str, Any]:
+    """Sparse-update an invoice. Today only `EmailStatus` is accepted.
+
+    `EmailStatus` must be `NotSet`, `NeedToSend` or `EmailSent`. Mark an
+    invoice sent after emailing it yourself. Returns the invoice unchanged if
+    it already has that value. 409 on a SyncToken conflict (retry), 400 when
+    QuickBooks refuses, 404 when no invoice has that id in this company.
+    """
+    unknown = sorted(set(changes) - set(_PATCHABLE_INVOICE_FIELDS))
+    if unknown or not changes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Only {list(_PATCHABLE_INVOICE_FIELDS)} can be patched; got {sorted(changes)}.",
+        )
+    value = changes["EmailStatus"]
+    if value not in INVOICE_EMAIL_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"EmailStatus must be one of {list(INVOICE_EMAIL_STATUSES)}.",
+        )
+    # has_body=False: only a checked value reaches the service, so a
+    # KeyError/TypeError there is a malformed QBO response, a logged 500.
+    return await run_qbo_write(
+        qbo.set_invoice_email_status(company_id, invoice_id, value),
+        entity="invoice",
+        has_body=False,
+    )
+
+
+@router.get(
+    "/{invoice_id}/pdf",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+async def get_invoice_pdf(
+    invoice_id: int,
+    company_id: int = Query(..., description="QBO company ID"),
+    qbo: QBOService = Depends(_get_service),
+) -> Response:
+    """QuickBooks' PDF of an invoice, as application/pdf. 404 if no such invoice."""
+    try:
+        pdf = await qbo.get_invoice_pdf(company_id, invoice_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"QBO API error: {e}")
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="invoice-{invoice_id}.pdf"'},
+    )
+
+
+@router.post("/{invoice_id}/void", response_model=dict[str, Any])
+async def void_invoice(
+    invoice_id: int,
+    company_id: int = Query(..., description="QBO company ID"),
+    qbo: QBOService = Depends(_get_service),
+) -> dict[str, Any]:
+    """Void an invoice. QuickBooks keeps it with every amount at zero.
+
+    QuickBooks writes "Voided" into `PrivateNote`. Idempotent: an invoice
+    already voided comes back 200 with `already_voided: true`. 404 when no
+    invoice with that id exists in this company. A void QuickBooks refuses
+    (an invoice with a payment applied, a closed period) is a 400 carrying
+    its text.
+    """
+    return await run_qbo_write(
+        qbo.void_invoice(company_id, invoice_id),
+        entity="invoice void",
+        # No request body: a KeyError/TypeError is our bug, a logged 500.
+        has_body=False,
+    )
 
 
 @router.get("/{invoice_id}", response_model=dict[str, Any])
