@@ -1456,6 +1456,10 @@ class QBOService:
                     ref.name = customer_data[ref_field].get("name")
                     setattr(cust, ref_field, ref)
 
+            # Customer() starts with Job=False, which contradicts a ParentRef:
+            # QuickBooks refuses that create with 2010 (#115).
+            cust.Job = True if customer_data.get("ParentRef") else None
+
             return cust
 
         cust = _build()
@@ -1594,6 +1598,11 @@ class QBOService:
                     ref.value = str(item_data[ref_field]["value"])
                     ref.name = item_data[ref_field].get("name")
                     setattr(item, ref_field, ref)
+
+            # Item() starts with SubItem=False, which contradicts a ParentRef:
+            # QuickBooks refuses that create with 6150 (#115).
+            if "SubItem" not in item_data:
+                item.SubItem = True if item_data.get("ParentRef") else None
 
             return item
 
