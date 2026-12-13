@@ -117,7 +117,8 @@ All `/api/*` endpoints require `X-API-Key` header.
 | GET | `/api/reports/balance-sheet` | Balance Sheet report |
 | GET | `/api/reports/profit-and-loss` | P&L report |
 | GET | `/api/reports/general-ledger` | General Ledger report |
-| POST | `/api/customers/` | Create a customer |
+| POST | `/api/customers/` | Create a customer (a `ParentRef` makes a sub-customer, sent with `Job: true`) |
+| PATCH | `/api/customers/{id}` | Sparse-update a customer's names, contact, addresses, terms, notes or `Active`; `CurrencyRef` refused |
 | GET | `/api/vendors/lookup` | Find vendors, active and inactive, by exact `display_name` and/or `email` (one required; 503 if the walk is truncated) |
 | GET | `/api/accounts/lookup` | Find accounts, active and inactive, by exact `name`; returns every match, so read `FullyQualifiedName` / `ParentRef` |
 | POST | `/api/vendors/` | Create a vendor (accepts `Request-Id`; `Vendor1099` is passed through, and omitted means the SDK default `false`) |
