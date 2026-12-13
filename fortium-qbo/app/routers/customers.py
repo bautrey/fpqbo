@@ -110,6 +110,37 @@ async def create_customer(
     )
 
 
+@router.patch("/{customer_id}", response_model=dict[str, Any])
+async def patch_customer(
+    customer_id: int,
+    company_id: int = Query(..., description="QBO company ID"),
+    changes: dict[str, Any] = Body(..., description='e.g. {"DisplayName": "Acme Corp"}'),
+    qbo: QBOService = Depends(_get_service),
+) -> dict[str, Any]:
+    """Sparse-update a customer (PartnerConnect #906).
+
+    Accepted: DisplayName, CompanyName, GivenName, MiddleName, FamilyName,
+    Title, Suffix, Notes, PrintOnCheckName (strings), Active (boolean),
+    PrimaryEmailAddr {Address}, PrimaryPhone and Mobile {FreeFormNumber},
+    BillAddr and ShipAddr {Line1-5, City, CountrySubDivisionCode, PostalCode,
+    Country}, SalesTermRef {value}. A nested object replaces QuickBooks' copy
+    whole, so send every line of an address. Any other key is a 400, including
+    CurrencyRef, which QuickBooks will not change once the customer has
+    transactions.
+
+    Returns the customer unchanged if it already holds every value. 409 on a
+    SyncToken conflict (retry), 400 when QuickBooks refuses, 404 when no
+    customer has that id in this company.
+    """
+    # has_body=False: build_customer_patch checks the body inside the service
+    # and raises QboBadPayload itself, so a KeyError/TypeError past it is ours.
+    return await run_qbo_write(
+        qbo.update_customer(company_id, customer_id, changes),
+        entity="customer",
+        has_body=False,
+    )
+
+
 @router.get("/{customer_id}", response_model=dict[str, Any])
 async def get_customer(
     customer_id: int,

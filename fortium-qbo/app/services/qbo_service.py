@@ -521,6 +521,66 @@ def build_invoice_payload(data: Any) -> dict[str, Any]:
     return payload
 
 
+# Customer fields a caller may change (PartnerConnect #906). Strings are sent
+# as given; nested objects replace QuickBooks' copy whole, as a sparse update
+# does. CurrencyRef is left out on purpose: QuickBooks refuses a currency change
+# once the customer has transactions. ParentRef and Job are left out because a
+# change of hierarchy is not a field edit.
+_CUSTOMER_PATCH_STRINGS = (
+    "DisplayName", "CompanyName", "GivenName", "MiddleName", "FamilyName",
+    "Title", "Suffix", "Notes", "PrintOnCheckName",
+)
+_CUSTOMER_PATCH_OBJECTS = {
+    "PrimaryEmailAddr": ("Address",),
+    "PrimaryPhone": ("FreeFormNumber",),
+    "Mobile": ("FreeFormNumber",),
+    "BillAddr": ("Line1", "Line2", "Line3", "Line4", "Line5", "City",
+                 "CountrySubDivisionCode", "PostalCode", "Country"),
+    "ShipAddr": ("Line1", "Line2", "Line3", "Line4", "Line5", "City",
+                 "CountrySubDivisionCode", "PostalCode", "Country"),
+    "SalesTermRef": ("value",),
+}
+
+
+def build_customer_patch(changes: Any) -> dict[str, Any]:
+    """Check a customer PATCH body against the closed field list.
+
+    Raises QboBadPayload (400) for an empty body, an unknown key, a wrong type,
+    or an unknown key inside a nested object, so nothing reaches QuickBooks
+    that the caller did not mean and QuickBooks would not take.
+    """
+    if not isinstance(changes, dict) or not changes:
+        raise QboBadPayload("Customer update needs at least one field.")
+    allowed = set(_CUSTOMER_PATCH_STRINGS) | set(_CUSTOMER_PATCH_OBJECTS) | {"Active"}
+    unknown = sorted(set(changes) - allowed)
+    if unknown:
+        raise QboBadPayload(
+            f"Customer fields not accepted: {', '.join(unknown)}. "
+            f"Accepted: {', '.join(sorted(allowed))}."
+        )
+    patch: dict[str, Any] = {}
+    for key, value in changes.items():
+        if key == "Active":
+            if not isinstance(value, bool):
+                raise QboBadPayload("Active must be true or false.")
+            patch[key] = value
+        elif key in _CUSTOMER_PATCH_STRINGS:
+            if not isinstance(value, str):
+                raise QboBadPayload(f"{key} must be a string.")
+            patch[key] = value
+        else:
+            keys = _CUSTOMER_PATCH_OBJECTS[key]
+            if not isinstance(value, dict) or not value:
+                raise QboBadPayload(f"{key} must be an object with {', '.join(keys)}.")
+            bad = sorted(set(value) - set(keys))
+            if bad:
+                raise QboBadPayload(f"{key} fields not accepted: {', '.join(bad)}.")
+            if any(not isinstance(v, str) for v in value.values()):
+                raise QboBadPayload(f"{key} values must be strings.")
+            patch[key] = dict(value)
+    return patch
+
+
 def _active_clause(active_only: bool) -> str:
     """Build the Active portion of a QBO query.
 
@@ -1812,16 +1872,41 @@ class QBOService:
         2000-4999; its other subclasses (auth, severe, not found) are not the
         caller's fault and propagate.
         """
+        return await self._sparse_update(
+            entity, company_id, entity_id, {field: value},
+            label=label, op=f"set_{label.lower()}_{field.lower()}",
+        )
+
+    async def _sparse_update(
+        self,
+        entity,
+        company_id: int,
+        entity_id: int,
+        fields: dict[str, Any],
+        *,
+        label: str,
+        op: str,
+    ) -> dict[str, Any]:
+        """Sparse-update several fields at once; see `_set_field` for the rules.
+
+        A no-op when every field already holds the value asked for. A nested
+        object counts as already there when each key sent matches.
+        """
         import json as _json
 
         company = self._get_company(company_id)
         client = self._get_client(company)
-        record = await self._fetch_by_id(
-            entity, entity_id, client=client,
-            op=f"set_{label.lower()}_{field.lower()}", label=label,
-        )
-        if getattr(record, field, None) == value:
-            return record.to_dict()
+        record = await self._fetch_by_id(entity, entity_id, client=client, op=op, label=label)
+        current = record.to_dict()
+
+        def _holds(key: str, value: Any) -> bool:
+            have = current.get(key)
+            if isinstance(value, dict):
+                return isinstance(have, dict) and all(have.get(k) == v for k, v in value.items())
+            return have == value
+
+        if all(_holds(k, v) for k, v in fields.items()):
+            return current
 
         def _update():
             url = "{0}/company/{1}/{2}".format(client.api_url, client.company_id, label.lower())
@@ -1829,12 +1914,12 @@ class QBOService:
                 "Id": str(record.Id),
                 "SyncToken": str(record.SyncToken),
                 "sparse": True,
-                field: value,
+                **fields,
             }
             response = client.post(url, _json.dumps(payload), params={"operation": "update"})
             return entity.from_json(response[label])
 
-        logger.info(f"Setting {label} {entity_id} {field}={value} for company {company.code}")
+        logger.info(f"Updating {label} {entity_id} {sorted(fields)} for company {company.code}")
         try:
             result = await asyncio.to_thread(_update)
         except QuickbooksException as e:
@@ -1861,6 +1946,21 @@ class QBOService:
         self, company_id: int, account_id: int, active: bool
     ) -> dict[str, Any]:
         return await self._set_active(Account, company_id, account_id, active, label="Account")
+
+    async def update_customer(
+        self, company_id: int, customer_id: int, changes: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Sparse-update a customer's own fields (PartnerConnect #906).
+
+        The body is checked against a closed list before anything is fetched,
+        so a refused body costs no QuickBooks call. Returns the customer
+        unchanged when it already holds every value sent.
+        """
+        fields = build_customer_patch(changes)
+        return await self._sparse_update(
+            Customer, company_id, customer_id, fields,
+            label="Customer", op="update_customer",
+        )
 
     async def get_bills(
         self,
