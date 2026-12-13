@@ -43,8 +43,10 @@ the HTTP method.
                               so these never come from after the write (#89).
 - ``QuickbooksException`` / ``ValidationException`` (exact types, see
   ``qbo_refusal``) → QBO refused the request: 400 ``"QBO refused: <QBO text>"``,
-  409 for 5010 (stale SyncToken), 503 for 3001 (throttle). The SDK's other
-  subclasses (auth, severe, unsupported, general, not found) fall through.
+  409 for 5010 (stale SyncToken), 503 for 3001 (throttle). A
+  ``GeneralException`` with a code in ``GENERAL_REFUSAL_CODES`` (700) is also
+  400. The SDK's other subclasses (auth, severe, unsupported, other general,
+  not found) fall through.
 - any other ``Exception``  → logged at error level (with traceback) THEN 500
                               with the existing ``f"QBO API error: {e}"`` detail.
 

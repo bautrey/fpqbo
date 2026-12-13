@@ -84,8 +84,9 @@ async def create_item(
     account Id won't exist in the sandbox, so resolve the sandbox account Id
     (via GET /api/accounts/) before creating.
 
-    A `ParentRef` must name an item of `"Type": "Category"`. QuickBooks refuses
-    any other parent with code 700 "Parent Reference Invalid", returned as 400.
+    A `ParentRef` should name an item of `"Type": "Category"`. Sandbox
+    QuickBooks refused a Service parent with code 700 "Parent Reference
+    Invalid ... Select a category.", which is returned as 400.
 
     Example body:
     {

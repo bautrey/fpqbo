@@ -188,9 +188,12 @@ def test_throttle_is_a_qbo_unavailable_503():
         AuthorizationException("auth", 120, "d"),
         SevereException("severe", 10000, "d"),
         UnsupportedException("unsupported", 500, "d"),
+        # Only codes seen refusing a request body become 400 (#120); an
+        # unconfirmed general fault stays a logged 500.
+        GeneralException("general", 1000, "d"),
         ObjectNotFoundException("missing", 610, "d"),
     ],
-    ids=["auth", "severe", "unsupported", "notfound"],
+    ids=["auth", "severe", "unsupported", "general-unconfirmed", "notfound"],
 )
 def test_other_sdk_subclasses_keep_the_500(exc):
     err = _write(exc)
