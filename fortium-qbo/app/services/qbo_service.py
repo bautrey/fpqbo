@@ -11,6 +11,7 @@ from intuitlib.client import AuthClient
 from intuitlib.enums import Scopes
 from quickbooks import QuickBooks
 from quickbooks.exceptions import (
+    GeneralException,
     ObjectNotFoundException,
     QuickbooksException,
     SevereException,
@@ -309,14 +310,19 @@ def qbo_refusal(e: QuickbooksException) -> HTTPException | None:
 def _map_refusal(e: QuickbooksException) -> HTTPException | None:
     """Map a QBO business-rule refusal to the caller's HTTP error, else None.
 
-    The SDK raises the bare QuickbooksException for codes 5000-9999 and
-    ValidationException for 2000-4999. Both are the caller's request being
-    refused, so they are 4xx: 5010 (stale SyncToken) is 409, 3001 (throttle) is
-    503, anything else is 400. The SDK's other subclasses (auth, severe,
-    unsupported, general, not found) are not the caller's fault: None, so the
-    caller keeps its own handling. Exact types, not isinstance, so those
-    subclasses are never swept in.
+    The SDK raises the bare QuickbooksException for codes 5000-9999,
+    ValidationException for 2000-4999 and GeneralException for 600-1999 other
+    than 610. All three are the caller's request being refused, so they are
+    4xx: 5010 (stale SyncToken) is 409, 3001 (throttle) is 503, anything else
+    is 400. GeneralException is only ever raised from a Fault QuickBooks
+    returned, so nothing booked: 700 "Parent Reference Invalid" was a 500
+    until #120. The SDK's other subclasses (auth, severe, unsupported, not
+    found) are not the caller's fault: None, so the caller keeps its own
+    handling. Exact types, not isinstance, so those subclasses are never swept
+    in.
     """
+    if type(e) is GeneralException:
+        return HTTPException(status_code=400, detail=f"QBO refused: {e}")
     if type(e) not in (QuickbooksException, ValidationException):
         return None
     # Only a Fault QBO actually returned (handle_exceptions, codes 2000-9999)

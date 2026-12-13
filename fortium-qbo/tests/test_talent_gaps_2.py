@@ -188,15 +188,27 @@ def test_throttle_is_a_qbo_unavailable_503():
         AuthorizationException("auth", 120, "d"),
         SevereException("severe", 10000, "d"),
         UnsupportedException("unsupported", 500, "d"),
-        GeneralException("general", 700, "d"),
         ObjectNotFoundException("missing", 610, "d"),
     ],
-    ids=["auth", "severe", "unsupported", "general", "notfound"],
+    ids=["auth", "severe", "unsupported", "notfound"],
 )
 def test_other_sdk_subclasses_keep_the_500(exc):
     err = _write(exc)
     assert err.status_code == 500
     assert err.detail.startswith("QBO API error: ")
+
+
+def test_a_general_fault_is_a_400_refusal():
+    # #120: QuickBooks answered a sub-item under a Service parent with
+    # "QB General Exception 700: Parent Reference Invalid ... Select a category."
+    # The SDK raises GeneralException only for a Fault QuickBooks returned
+    # (600-1999 except 610), so the request was refused and nothing booked.
+    err = _write(GeneralException(
+        "Parent Reference Invalid", 700, "Parent Reference Invalid : Select a category."
+    ))
+    assert err.status_code == 400
+    assert err.detail.startswith("QBO refused: ")
+    assert "700" in err.detail and "Select a category" in err.detail
 
 
 @pytest.mark.parametrize(
