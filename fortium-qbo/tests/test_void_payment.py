@@ -62,13 +62,18 @@ class _FakePayment:
         fresh.__dict__.update(cls._instance.__dict__)
         return fresh
 
+    ack_lost = False
+
     def void(self, qb=None):
         type(self).calls.append("void")
+        if type(self).ack_lost:
+            return None  # SDK: a Fault with an empty Error list
         server = type(self)._instance
         server.TotalAmt = 0.0
         server.Line = []
         server.PrivateNote = "Voided"
         server.SyncToken = str(int(server.SyncToken) + 1)
+        return {"Payment": {"Id": self.Id}}
 
     def to_dict(self):
         return {
@@ -82,6 +87,7 @@ class _FakePayment:
 
 def _svc(monkeypatch):
     _FakePayment.reset()
+    monkeypatch.setattr(_FakePayment, "ack_lost", False)
     svc = QBOService.__new__(QBOService)
     svc.db = None
     svc._clients = {}
@@ -105,6 +111,16 @@ def test_voiding_returns_the_re_read_voided_payment(monkeypatch):
     assert _FakePayment.fetched_ids == [404, 404], "fetch, then re-read the same id"
     assert result["TotalAmt"] == 0.0
     assert result["already_voided"] is False
+
+
+def test_a_lost_void_acknowledgement_is_never_reported_as_success(monkeypatch):
+    from app.exceptions import QboUnavailable
+    svc = _svc(monkeypatch)
+    monkeypatch.setattr(_FakePayment, "ack_lost", True)
+
+    with pytest.raises(QboUnavailable):
+        _run(svc.void_payment(company_id=5, entity_id=404))
+    assert _FakePayment.calls.count("void") == 1
 
 
 def test_an_unknown_payment_is_a_404_and_nothing_is_voided(monkeypatch):

@@ -302,6 +302,30 @@ def test_void_journal_entry_success(monkeypatch):
     assert result["Id"] == "78862"
 
 
+def test_void_journal_entry_lost_acknowledgement_is_never_success(monkeypatch):
+    # client.post returns None when QuickBooks sends a Fault with an empty
+    # Error list; that is an unknown outcome, never {"status": "Voided"}.
+    from app.exceptions import QboUnavailable
+    svc = _make_service()
+    monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
+    posts = []
+    fake_client = SimpleNamespace(
+        api_url="https://quickbooks.api.intuit.com/v3",
+        company_id="9130000000000",
+        post=lambda url, data, params=None: posts.append(url),
+    )
+    monkeypatch.setattr(svc, "_get_client", lambda _co: fake_client)
+    monkeypatch.setattr(
+        qbo_service_module.JournalEntry, "get",
+        classmethod(lambda cls, _id, qb=None: SimpleNamespace(Id="78862", SyncToken="0")),
+        raising=True,
+    )
+
+    with pytest.raises(QboUnavailable):
+        _run(svc.void_journal_entry(1, 78862))
+    assert len(posts) == 1
+
+
 def test_void_journal_entry_not_found(monkeypatch):
     svc = _make_service()
     monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
