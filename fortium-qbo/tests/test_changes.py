@@ -195,11 +195,16 @@ def test_the_cap_refusal_never_advises_moving_since_forward(monkeypatch):
         {"CDCResponse": [{"QueryResponse": [{"Invoice": [EDITED_INVOICE]}, {"Bill": {"Id": "77"}}]}]},
         {"CDCResponse": [{"QueryResponse": [{"Invoice": [EDITED_INVOICE]}, {"Bill": None}]}]},
         {"CDCResponse": "not a list"},
+        {"CDCResponse": None},
+        {"CDCResponse": 5},
+        {"CDCResponse": [None]},
+        {"CDCResponse": {"QueryResponse": []}},
         {"CDCResponse": [{"QueryResponse": {"Invoice": [EDITED_INVOICE]}}]},
     ],
     ids=["fault-in-element", "no-queryresponse", "fault-in-group", "group-not-a-dict",
          "fault-beside-queryresponse", "entity-payload-dict", "entity-payload-null",
-         "cdcresponse-not-a-list", "queryresponse-not-a-list"],
+         "cdcresponse-not-a-list", "queryresponse-not-a-list",
+         "cdcresponse-null", "cdcresponse-int", "element-null", "cdcresponse-dict"],
 )
 def test_an_element_without_a_queryresponse_is_unavailable_not_empty(
     monkeypatch, answer
@@ -208,6 +213,18 @@ def test_an_element_without_a_queryresponse_is_unavailable_not_empty(
 
     with pytest.raises(QboUnavailable):
         asyncio.run(_svc(monkeypatch, client).get_changes(1, T))
+
+
+def test_an_unknown_scalar_beside_an_entity_list_is_tolerated(monkeypatch):
+    # Only a known entity whose payload is not a list fails the answer; a
+    # scalar QuickBooks adds later must not take the feed down.
+    answer = _cdc(Invoice=[EDITED_INVOICE])
+    answer["CDCResponse"][0]["QueryResponse"][0]["moreResults"] = False
+    client = _FakeClient(answer)
+
+    rows = asyncio.run(_svc(monkeypatch, client).get_changes(1, T))
+
+    assert [r["id"] for r in rows] == ["142"]
 
 
 def test_a_group_under_the_cap_is_returned(monkeypatch):

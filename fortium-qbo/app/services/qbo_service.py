@@ -219,10 +219,6 @@ def _require_void_ack(ack: Any, label: str, entity_id: Any) -> None:
         )
 
 
-# Scalar paging keys QuickBooks puts beside each entity list in a CDC group.
-_CDC_GROUP_SCALARS = frozenset({"startPosition", "maxResults", "totalCount"})
-
-
 def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
     """Turn QuickBooks' CDC answer into `{entity, id, deleted, record}` rows.
 
@@ -236,10 +232,10 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
             `CDC_RESPONSE_CAP` objects in total and may be cut short. No rows
             are returned.
     """
-    if not isinstance(result, dict) or "CDCResponse" not in result:
+    if not isinstance(result, dict) or not isinstance(result.get("CDCResponse"), list):
         raise QboUnavailable(
-            "QuickBooks answered the change query without a CDCResponse, so "
-            "what changed is unknown; retry."
+            "QuickBooks answered the change query without a CDCResponse list, "
+            "so what changed is unknown; retry."
         )
     groups: list[tuple[str, list]] = []
     for response in result["CDCResponse"]:
@@ -248,13 +244,13 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
         # beside a QueryResponse fails the element too.
         if (
             not isinstance(response, dict)
-            or "QueryResponse" not in response
+            or not isinstance(response.get("QueryResponse"), list)
             or "Fault" in response
         ):
+            shape = ", ".join(response) if isinstance(response, dict) else repr(response)
             raise QboUnavailable(
                 "QuickBooks answered part of the change query without results "
-                f"({', '.join(response) or 'empty'}), so what changed is "
-                "unknown; retry."
+                f"({shape or 'empty'}), so what changed is unknown; retry."
             )
         for group in response["QueryResponse"]:
             # A group can carry its own Fault for one entity while the others
@@ -268,9 +264,11 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
             for entity, objects in group.items():
                 if isinstance(objects, list):
                     groups.append((entity, objects))
-                elif entity not in _CDC_GROUP_SCALARS:
+                elif entity in CDC_SUPPORTED_ENTITIES:
                     # An entity whose payload is not a list would be read as
-                    # unchanged while the rest return with a watermark.
+                    # unchanged while the rest return with a watermark. Other
+                    # scalars (startPosition, maxResults, anything added
+                    # later) describe the page and are ignored.
                     raise QboUnavailable(
                         f"QuickBooks answered {entity} in the change query "
                         f"with {type(objects).__name__}, not a list, so what "
@@ -3051,6 +3049,7 @@ class QBOService:
             }
             params = {"operation": "update", "include": "void"}
             response = client.post(url, _json.dumps(payload), params=params)
+            _require_void_ack(response, "journal entry", entity_id)
             if isinstance(response, dict) and "JournalEntry" in response:
                 return JournalEntry.from_json(response["JournalEntry"])
             return response
