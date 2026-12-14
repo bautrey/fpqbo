@@ -202,6 +202,27 @@ def _changed_since_clause(changed_since: datetime | None) -> str | None:
     return timestamp_bound("MetaData.LastUpdatedTime", ">=", changed_since)
 
 
+def _require_void_ack(ack: Any, label: str, entity_id: Any) -> None:
+    """Refuse a void whose answer the SDK lost.
+
+    python-quickbooks 0.9.12's void() returns whatever make_request returns,
+    and make_request returns None when QuickBooks sent a Fault with an empty
+    Error list: nothing raised, and whether the void applied is unknown. The
+    re-read after it can show the still-live record, which would be reported
+    as a fresh void. Never retried: a void is not idempotent.
+    """
+    if not ack:
+        raise QboUnavailable(
+            f"QuickBooks answered the {label} {entity_id} void with a fault it "
+            "did not describe, so whether it is voided is unknown. Re-read it "
+            "before retrying."
+        )
+
+
+# Scalar paging keys QuickBooks puts beside each entity list in a CDC group.
+_CDC_GROUP_SCALARS = frozenset({"startPosition", "maxResults", "totalCount"})
+
+
 def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
     """Turn QuickBooks' CDC answer into `{entity, id, deleted, record}` rows.
 
@@ -223,8 +244,13 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
     groups: list[tuple[str, list]] = []
     for response in result["CDCResponse"]:
         # An element holding a Fault, or nothing, describes no changes; an
-        # empty list from it would be read as "nothing changed".
-        if "QueryResponse" not in response:
+        # empty list from it would be read as "nothing changed". A Fault
+        # beside a QueryResponse fails the element too.
+        if (
+            not isinstance(response, dict)
+            or "QueryResponse" not in response
+            or "Fault" in response
+        ):
             raise QboUnavailable(
                 "QuickBooks answered part of the change query without results "
                 f"({', '.join(response) or 'empty'}), so what changed is "
@@ -242,6 +268,14 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
             for entity, objects in group.items():
                 if isinstance(objects, list):
                     groups.append((entity, objects))
+                elif entity not in _CDC_GROUP_SCALARS:
+                    # An entity whose payload is not a list would be read as
+                    # unchanged while the rest return with a watermark.
+                    raise QboUnavailable(
+                        f"QuickBooks answered {entity} in the change query "
+                        f"with {type(objects).__name__}, not a list, so what "
+                        "changed is unknown; retry."
+                    )
     total = sum(len(objects) for _, objects in groups)
     if total >= CDC_RESPONSE_CAP:
         counts = ", ".join(f"{entity} {len(objects)}" for entity, objects in groups)
@@ -2167,7 +2201,7 @@ class QBOService:
             return result
 
         def _void():
-            existing.void(qb=client)
+            _require_void_ack(existing.void(qb=client), "invoice", invoice_id)
             # Re-read: QBO answers the void with a sparse object.
             return Invoice.get(invoice_id, qb=client)
 
@@ -2434,7 +2468,7 @@ class QBOService:
             return result
 
         def _void():
-            existing.void(qb=client)
+            _require_void_ack(existing.void(qb=client), "payment", entity_id)
             # Re-read: QBO answers the void with a sparse object.
             return Payment.get(entity_id, qb=client)
 
@@ -2702,7 +2736,7 @@ class QBOService:
             return result
 
         def _void():
-            existing.void(qb=client)
+            _require_void_ack(existing.void(qb=client), "bill payment", entity_id)
             # Re-read rather than trusting the void's response: QBO answers a
             # sparse update with a sparse object, so the caller would get a
             # near-empty payment back instead of the zeroed one.

@@ -276,14 +276,21 @@ class _FakeInvoice:
         fresh.Line = [_Line(line.Amount) for line in cls._instance.Line]
         return fresh
 
+    ack_lost = False
+
     def void(self, qb=None):
         type(self).calls.append("void")
+        if type(self).ack_lost:
+            # SDK 0.9.12: a Fault with an empty Error list makes make_request
+            # return None; the books are unchanged as far as anyone knows.
+            return None
         server = type(self)._instance
         # Measured shape, FOR-138 invoice 81272: lines kept, all zero.
         server.TotalAmt = 0
         server.Line = [_Line(0) for _ in server.Line]
         server.PrivateNote = "Voided"
         server.SyncToken = str(int(server.SyncToken) + 1)
+        return {"Invoice": {"Id": self.Id}}
 
     def to_dict(self):
         return {"Id": self.Id, "TotalAmt": self.TotalAmt, "PrivateNote": self.PrivateNote,
@@ -292,6 +299,7 @@ class _FakeInvoice:
 
 def _void_svc(monkeypatch):
     _FakeInvoice.reset()
+    monkeypatch.setattr(_FakeInvoice, "ack_lost", False)
     monkeypatch.setattr("app.services.qbo_service.Invoice", _FakeInvoice)
     return _svc(monkeypatch, object())
 
@@ -305,6 +313,18 @@ def test_voiding_returns_the_re_read_voided_invoice(monkeypatch):
     assert _FakeInvoice.fetched_ids == [81272, 81272]
     assert result["TotalAmt"] == 0 and result["PrivateNote"] == "Voided"
     assert result["already_voided"] is False
+
+
+def test_a_lost_void_acknowledgement_is_never_reported_as_success(monkeypatch):
+    # CodeRabbit on #117: void() returning None means the SDK swallowed a
+    # Fault, so the outcome is unknown. Answer that, once, with no retry.
+    from app.exceptions import QboUnavailable
+    svc = _void_svc(monkeypatch)
+    monkeypatch.setattr(_FakeInvoice, "ack_lost", True)
+
+    with pytest.raises(QboUnavailable):
+        _run(svc.void_invoice(1, 81272))
+    assert _FakeInvoice.calls.count("void") == 1
 
 
 def test_voiding_an_already_voided_invoice_is_a_no_op(monkeypatch):

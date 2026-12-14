@@ -181,8 +181,25 @@ def test_the_cap_refusal_never_advises_moving_since_forward(monkeypatch):
             ]
         },
         {"CDCResponse": [{"QueryResponse": ["not a group"]}]},
+        # CodeRabbit on #101: a Fault beside a QueryResponse in one element.
+        {
+            "CDCResponse": [
+                {
+                    "QueryResponse": [{"Invoice": [EDITED_INVOICE]}],
+                    "Fault": {"Error": [{"code": "10000"}]},
+                }
+            ]
+        },
+        # CodeRabbit on #101: an entity payload that is not a list was dropped
+        # while the other groups returned with a watermark.
+        {"CDCResponse": [{"QueryResponse": [{"Invoice": [EDITED_INVOICE]}, {"Bill": {"Id": "77"}}]}]},
+        {"CDCResponse": [{"QueryResponse": [{"Invoice": [EDITED_INVOICE]}, {"Bill": None}]}]},
+        {"CDCResponse": "not a list"},
+        {"CDCResponse": [{"QueryResponse": {"Invoice": [EDITED_INVOICE]}}]},
     ],
-    ids=["fault-in-element", "no-queryresponse", "fault-in-group", "group-not-a-dict"],
+    ids=["fault-in-element", "no-queryresponse", "fault-in-group", "group-not-a-dict",
+         "fault-beside-queryresponse", "entity-payload-dict", "entity-payload-null",
+         "cdcresponse-not-a-list", "queryresponse-not-a-list"],
 )
 def test_an_element_without_a_queryresponse_is_unavailable_not_empty(
     monkeypatch, answer

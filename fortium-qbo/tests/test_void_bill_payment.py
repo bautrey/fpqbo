@@ -91,8 +91,13 @@ class _FakeBillPayment:
         type(self).calls.append("void")
         if type(self).void_raises:
             raise type(self).void_raises
+        if type(self).ack_lost:
+            return None  # SDK: a Fault with an empty Error list
         self.TotalAmt = 0.0
         self.SyncToken = str(int(self.SyncToken) + 1)
+        return {"BillPayment": {"Id": self.Id}}
+
+    ack_lost = False
 
 
     def to_dict(self):
@@ -106,6 +111,7 @@ class _FakeBillPayment:
 
 def _svc(monkeypatch):
     _FakeBillPayment.reset()
+    monkeypatch.setattr(_FakeBillPayment, "ack_lost", False)
     svc = QBOService.__new__(QBOService)
     svc.db = None
     svc._clients = {}
@@ -127,6 +133,16 @@ def test_voiding_zeroes_the_payment(monkeypatch):
 
     assert result["TotalAmt"] == 0.0, "a voided payment must stop closing its bill"
     assert "void" in _FakeBillPayment.calls
+
+
+def test_a_lost_void_acknowledgement_is_never_reported_as_success(monkeypatch):
+    from app.exceptions import QboUnavailable
+    svc = _svc(monkeypatch)
+    monkeypatch.setattr(_FakeBillPayment, "ack_lost", True)
+
+    with pytest.raises(QboUnavailable):
+        _run(svc.void_bill_payment(company_id=2, entity_id=659))
+    assert _FakeBillPayment.calls.count("void") == 1
 
 
 def test_an_unknown_payment_is_a_404_not_a_silent_success(monkeypatch):
