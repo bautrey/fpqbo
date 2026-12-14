@@ -51,7 +51,7 @@ Each deployed caller has its own key, so a leak can be revoked without taking th
 | pipeline (Render `srv-d5dcep1r0fns73agnu20`) | env `FPQBO_API_KEY` | `fpqbo-api-key-pipeline` | read-only |
 | fortiumtax-api (Render `srv-d7ru8hflk1mc73ddeep0`) | env `FPQBO_API_KEY` | `fpqbo-api-key-fortiumtax` | read/write |
 | FortiumHermes (AWS) | SSM `/fortiumhermes/extractors/fpqbo-api-key` | `fpqbo-api-key-hermes` | read-only |
-| PartnerConnect (UAT + prod, one key) | AWS Secrets Manager `partner-connect-uat` / `partner-connect-prod`, key `fpqbo-api-key` | `fpqbo-api-key-partnerconnect` | read-only |
+| PartnerConnect read-only (`fqbo_1e8047b`) | was AWS Secrets Manager `partner-connect-uat` / `partner-connect-prod`, key `fpqbo-api-key` | `fpqbo-api-key-partnerconnect` | REVOKED 2026-12-10; PartnerConnect uses the two write keys below |
 | PartnerConnect US write (FOR-138) | PartnerConnect's own secret | `fpqbo-api-key-partnerconnect-us` | read/write |
 | PartnerConnect CA write (FOR-971) | PartnerConnect's own secret | `fpqbo-api-key-partnerconnect-ca` | read/write |
 | Talent (FOR-138; talent-api, Render `srv-d5t8cfq4d50c73bvt960`) | env on talent-api | `fpqbo-api-key-talent` | read/write |
