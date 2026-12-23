@@ -7,7 +7,6 @@ from typing import Any, Callable
 
 import httpx
 import requests.exceptions as requests_exceptions
-from intuitlib.client import AuthClient
 from intuitlib.enums import Scopes
 from quickbooks import QuickBooks
 from quickbooks.exceptions import (
@@ -69,6 +68,7 @@ from app.models.qbo_company import QboCompany
 from fastapi import HTTPException
 
 from app.exceptions import QboBadPayload, QboCompanyDisconnected, QboNotFound, QboUnavailable
+from app.services.intuit_auth import AuthClient, refresh_lock
 from app.utils.paging import QBO_MAX_PAGE_SIZE, PagedResult
 from app.utils.qbo_query import (
     all_of,
@@ -89,6 +89,10 @@ QBO_MINOR_VERSION = 69
 
 # Token refresh buffer - refresh if expiring within this time
 TOKEN_REFRESH_BUFFER = timedelta(minutes=5)
+
+# How long to wait for another refresh of the same company. Waiters hold a pool
+# connection and a worker thread, so a hung Intuit must not keep them for long.
+REFRESH_WAIT_SECONDS = 10
 
 # Bounded retry for transient QBO faults (e.g. the intermittent
 # "QB Severe Exception 10000" 500s QBO returns on entity reads).
@@ -304,16 +308,17 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
 # `expired` and `refresh_failed` are deliberately NOT here, and the reason is
 # worth keeping because the obvious change is wrong. Both are written by a bare
 # `except Exception` around a refresh — qbo_oauth.py's manual-refresh handler
-# and _refresh_token respectively — so a single transient Intuit blip sets
-# them. Nothing automatic clears either one: the scheduler only refreshes
-# `active`, and refresh_all_now only `active` and `refresh_failed`. Gating here
-# on `expired` therefore converts one bad network moment into a permanent 409
-# for that company, destroying the self-heal it used to have — a request would
-# reach _get_client, find the token stale, refresh it, and set `active` again.
+# and _refresh_token respectively. An Intuit outage skips it (QboUnavailable),
+# but a failed save still sets them. Nothing scheduled clears either one: the
+# scheduler only refreshes `active`, and refresh_all_now only `active` and
+# `refresh_failed`. Gating here on `expired` would therefore turn one bad
+# moment into a permanent 409 for that company, destroying the self-heal: a
+# request reaches _get_client, finds the token stale, refreshes it, and sets
+# `active` again.
 #
 # Leaving them out costs nothing in signal. A company whose token really is
 # dead still attempts the refresh, that refresh still fails, and the raise site
-# answers QboCompanyDisconnected (409) with the reason. The status arrives from
+# answers QboUnavailable (503) with the reason. The status arrives from
 # where the evidence is, rather than from a flag that may be stale.
 RECONNECT_REQUIRED_STATUSES = frozenset({"disconnected"})
 
@@ -840,6 +845,11 @@ class QBOService:
             self.db.commit()
             logger.info(f"Refreshed token for company {code}")
 
+        except QboUnavailable:
+            # Intuit never refused the token. Leave the status alone, so the
+            # scheduler tries this company again.
+            logger.error("Intuit did not answer the refresh for %s", code)
+            raise
         except Exception as e:
             # Log the error with details
             logger.error(f"Token refresh failed for company {code}: {e}")
@@ -850,7 +860,7 @@ class QBOService:
                 # the session needing it even with nothing dirty. When Intuit
                 # itself failed nothing was written, and a rollback would hand
                 # the connection back, so the write below would wait on the
-                # pool (from the event loop, for the scheduler and requests).
+                # pool while holding the company's refresh lock.
                 if saving:
                     self.db.rollback()
                 company.token_status = "refresh_failed"
@@ -859,25 +869,69 @@ class QBOService:
                 logger.error(f"Failed to update token_status: {db_error}")
                 self.db.rollback()
 
-            # 503, which is what this PR specified and was reviewed against.
-            #
-            # A pass of this review changed it to 409 "reconnect this company",
-            # on the reasoning that the message already says so. That was
-            # wrong, for a reason worth leaving here: the `except Exception`
-            # above catches every failure, including requests.ConnectionError,
-            # Timeout and an Intuit 5xx. Labelling those 409 pages a human to
-            # perform an OAuth reconnect on a company whose authorization is
-            # perfectly good. 503 covers the transient case honestly and is
-            # still the fix that matters — before this PR all of it was a 404.
-            #
-            # Separating the two properly means asking _is_transient_qbo_error
-            # here and answering 409 only for a genuinely dead grant. That is
-            # a real improvement and it is filed, not smuggled in at the end
-            # of a review with nobody left to look at it.
+            # Still a 503: this also catches a failed save, which reconnecting
+            # does not fix. Answering 409 for a dead grant alone is #23.
             raise QboUnavailable(
                 f"Token refresh failed for {code}. "
                 f"Please reconnect at /admin/companies. Error: {e}"
             )
+
+    def refresh_if(
+        self, company: QboCompany, due: Callable[[QboCompany], bool]
+    ) -> bool:
+        """Refresh `company` if `due` still holds once its lock is ours.
+
+        Blocks on the pool, the lock and Intuit: call it in a thread. The
+        connection comes before the lock (see `RefreshLock`), and the row is
+        re-read inside it because another refresh or a disconnect may have
+        just finished.
+
+        Raises:
+            QboUnavailable: the refresh failed, or the one this call waited for
+                failed or did not finish in time.
+        """
+        self.db.connection()
+        lock = refresh_lock(company.id)
+        failures = lock.failures
+        if not lock.acquire(timeout=REFRESH_WAIT_SECONDS):
+            logger.error("Token refresh for company %s is still running", company.code)
+            raise QboUnavailable(
+                f"A token refresh for {company.code} is still running. Try again shortly."
+            )
+        try:
+            self.db.refresh(company)
+            if not due(company):
+                return False
+            if lock.failures != failures:
+                raise QboUnavailable(
+                    f"A token refresh for {company.code} just failed. Try again shortly."
+                )
+            try:
+                self._refresh_token(company)
+            except Exception:
+                lock.failures += 1
+                raise
+            return True
+        finally:
+            lock.release()
+
+    def _ensure_fresh_token(self, company: QboCompany) -> None:
+        """Refresh a stale token; 409 if the company was disconnected meanwhile."""
+        self.refresh_if(
+            company,
+            lambda c: c.token_status not in RECONNECT_REQUIRED_STATUSES
+            and self._needs_refresh(c),
+        )
+        self._get_company(company.id)
+
+    async def _client(self, company: QboCompany) -> QuickBooks:
+        """`_get_client` in a thread: it calls Intuit and may refresh the token.
+
+        asyncio's executor, not FastAPI's threadpool: this request holds a
+        pool connection, and the threadpool can fill with auth calls waiting
+        for one.
+        """
+        return await asyncio.to_thread(self._get_client, company)
 
     def _get_client(self, company: QboCompany) -> QuickBooks:
         """Get or create QuickBooks client for a company."""
@@ -886,7 +940,7 @@ class QBOService:
         if cache_key not in self._clients:
             # Check if token needs refresh
             if self._needs_refresh(company):
-                self._refresh_token(company)
+                self._ensure_fresh_token(company)
 
             credentials = settings.get_qbo_credentials(
                 company.region, is_sandbox=company.is_sandbox
@@ -1383,7 +1437,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of invoices, optionally filtered by date range."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Invoice,
             client=client,
@@ -1401,7 +1455,7 @@ class QBOService:
     ) -> PagedResult:
         """Get every invoice in a date range, paging until QBO runs out."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_all_pages(
             Invoice,
             client=client,
@@ -1414,7 +1468,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Get a specific invoice by ID."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Invoice, invoice_id, client=client, op="get_invoice_by_id", label="Invoice"
         )
@@ -1425,7 +1479,7 @@ class QBOService:
     ) -> dict[str, Any] | None:
         """Get a specific invoice by DocNumber."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             results = Invoice.where(string_equals("DocNumber", doc_number), qb=client)
@@ -1444,7 +1498,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the customer list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Customer,
             client=client,
@@ -1459,7 +1513,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Get a specific customer by ID."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Customer, customer_id, client=client, op="get_customer_by_id", label="Customer"
         )
@@ -1475,7 +1529,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of vendors, optionally limited to active ones."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Vendor,
             client=client,
@@ -1490,7 +1544,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Get a specific vendor by ID."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Vendor, vendor_id, client=client, op="get_vendor_by_id", label="Vendor"
         )
@@ -1513,7 +1567,7 @@ class QBOService:
             Created Customer as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             cust = Customer()
@@ -1592,7 +1646,7 @@ class QBOService:
             Created Account as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             acct = Account()
@@ -1668,7 +1722,7 @@ class QBOService:
             Created Item as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             item = Item()
@@ -1732,7 +1786,7 @@ class QBOService:
             Created Vendor as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             vnd = Vendor()
@@ -1799,7 +1853,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the chart of accounts."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Account,
             client=client,
@@ -1814,7 +1868,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Get a specific account by ID."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Account, account_id, client=client, op="get_account_by_id", label="Account"
         )
@@ -1825,7 +1879,7 @@ class QBOService:
     ) -> dict[str, Any] | None:
         """Get account by account number."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             results = Account.where(string_equals("AcctNum", account_number), qb=client)
@@ -1841,7 +1895,7 @@ class QBOService:
         caller to create a duplicate, so truncation is an error.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         page = await self._fetch_all_pages(entity, client=client, clause=clause, op=op)
         if page.has_more:
             raise QboUnavailable(f"{op}: result set too large to search completely")
@@ -1944,7 +1998,7 @@ class QBOService:
         import json as _json
 
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         record = await self._fetch_by_id(entity, entity_id, client=client, op=op, label=label)
         current = record.to_dict()
 
@@ -2026,7 +2080,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of bills, optionally filtered by date range."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Bill,
             client=client,
@@ -2041,7 +2095,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Get a specific bill by ID."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Bill, bill_id, client=client, op="get_bill_by_id", label="Bill"
         )
@@ -2060,7 +2114,7 @@ class QBOService:
             Deleted Bill as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _delete():
             bill = Bill.get(bill_id, qb=client)
@@ -2084,7 +2138,7 @@ class QBOService:
             Deleted Invoice as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _delete():
             invoice = Invoice.get(invoice_id, qb=client)
@@ -2114,7 +2168,7 @@ class QBOService:
 
         payload = build_invoice_payload(invoice_data)
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _create():
             response = client.create_object(
@@ -2140,7 +2194,7 @@ class QBOService:
     async def get_invoice_pdf(self, company_id: int, invoice_id: int) -> bytes:
         """Download QuickBooks' PDF of an invoice. A read, so it retries."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _download():
             return client.download_pdf("Invoice", invoice_id)
@@ -2183,7 +2237,7 @@ class QBOService:
             The Invoice as a dict after the re-read, plus `already_voided`.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             return Invoice.get(invoice_id, qb=client)
@@ -2234,7 +2288,7 @@ class QBOService:
         import json as _json
 
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _update():
             url = "{0}/company/{1}/bill".format(client.api_url, client.company_id)
@@ -2275,7 +2329,7 @@ class QBOService:
             Created Bill as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             bill = Bill()
@@ -2332,7 +2386,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of payments, optionally filtered by date range."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Payment,
             client=client,
@@ -2347,7 +2401,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Get a specific payment by ID."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Payment, payment_id, client=client, op="get_payment_by_id", label="Payment"
         )
@@ -2399,7 +2453,7 @@ class QBOService:
             raise QboBadPayload("Every Payment line needs a LinkedTxn naming the invoice it pays")
 
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             p = Payment()
@@ -2450,7 +2504,7 @@ class QBOService:
             The Payment as a dict after the re-read, plus `already_voided`.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             return Payment.get(entity_id, qb=client)
@@ -2490,7 +2544,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of bill payments."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             BillPayment,
             client=client,
@@ -2504,7 +2558,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             BillPayment, entity_id, client=client, op="get_bill_payment_by_id", label="BillPayment"
         )
@@ -2536,7 +2590,7 @@ class QBOService:
         give.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _read_bill():
             return Bill.get(bill_id, qb=client)
@@ -2623,7 +2677,7 @@ class QBOService:
             Created BillPayment as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             bp = BillPayment()
@@ -2710,7 +2764,7 @@ class QBOService:
             `already_voided` when it was found in that state.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             return BillPayment.get(entity_id, qb=client)
@@ -2808,7 +2862,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of credit memos."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             CreditMemo,
             client=client,
@@ -2822,7 +2876,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             CreditMemo, entity_id, client=client, op="get_credit_memo_by_id", label="CreditMemo"
         )
@@ -2841,7 +2895,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of deposits."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Deposit,
             client=client,
@@ -2855,7 +2909,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Deposit, entity_id, client=client, op="get_deposit_by_id", label="Deposit"
         )
@@ -2874,7 +2928,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of estimates."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Estimate,
             client=client,
@@ -2888,7 +2942,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Estimate, entity_id, client=client, op="get_estimate_by_id", label="Estimate"
         )
@@ -2907,7 +2961,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of journal entries."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             JournalEntry,
             client=client,
@@ -2921,7 +2975,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             JournalEntry, entity_id, client=client, op="get_journal_entry_by_id", label="JournalEntry"
         )
@@ -2944,7 +2998,7 @@ class QBOService:
             Created JournalEntry as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             je = JournalEntry()
@@ -3034,7 +3088,7 @@ class QBOService:
         import json as _json
 
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _void():
             je = JournalEntry.get(entity_id, qb=client)
@@ -3076,7 +3130,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of purchases, optionally filtered by date range."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Purchase,
             client=client,
@@ -3090,7 +3144,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Purchase, entity_id, client=client, op="get_purchase_by_id", label="Purchase"
         )
@@ -3109,7 +3163,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of purchase orders."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             PurchaseOrder,
             client=client,
@@ -3123,7 +3177,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             PurchaseOrder, entity_id, client=client, op="get_purchase_order_by_id", label="PurchaseOrder"
         )
@@ -3142,7 +3196,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of refund receipts."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             RefundReceipt,
             client=client,
@@ -3156,7 +3210,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             RefundReceipt, entity_id, client=client, op="get_refund_receipt_by_id", label="RefundReceipt"
         )
@@ -3175,7 +3229,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of sales receipts."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             SalesReceipt,
             client=client,
@@ -3189,7 +3243,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             SalesReceipt, entity_id, client=client, op="get_sales_receipt_by_id", label="SalesReceipt"
         )
@@ -3208,7 +3262,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of transfers."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Transfer,
             client=client,
@@ -3222,7 +3276,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Transfer, entity_id, client=client, op="get_transfer_by_id", label="Transfer"
         )
@@ -3242,7 +3296,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of vendor credits,optionally those with one DocNumber."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             VendorCredit,
             client=client,
@@ -3256,7 +3310,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             VendorCredit, entity_id, client=client, op="get_vendor_credit_by_id", label="VendorCredit"
         )
@@ -3279,7 +3333,7 @@ class QBOService:
             Created VendorCredit as dict
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             vc = VendorCredit()
@@ -3360,7 +3414,7 @@ class QBOService:
             QboNotFound: no credit with that id in this company.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             return VendorCredit.get(entity_id, qb=client)
@@ -3437,7 +3491,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the item (product/service) list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Item,
             client=client,
@@ -3451,7 +3505,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Item, entity_id, client=client, op="get_item_by_id", label="Item"
         )
@@ -3471,7 +3525,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the employee list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Employee,
             client=client,
@@ -3485,7 +3539,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Employee, entity_id, client=client, op="get_employee_by_id", label="Employee"
         )
@@ -3505,7 +3559,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the department list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Department,
             client=client,
@@ -3519,7 +3573,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Department, entity_id, client=client, op="get_department_by_id", label="Department"
         )
@@ -3538,7 +3592,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of time activities."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             TimeActivity,
             client=client,
@@ -3552,7 +3606,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             TimeActivity, entity_id, client=client, op="get_time_activity_by_id", label="TimeActivity"
         )
@@ -3566,7 +3620,7 @@ class QBOService:
         self, company_id: int
     ) -> dict[str, Any] | None:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             results = CompanyInfo.all(max_results=1, qb=client)
@@ -3601,7 +3655,7 @@ class QBOService:
         names = list(entities) if entities else list(CDC_DEFAULT_ENTITIES)
         since_text = timestamp_literal(since, label="since")
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             return client.change_data_capture(",".join(names), since_text)
@@ -3630,7 +3684,7 @@ class QBOService:
         self, company_id: int
     ) -> dict[str, Any] | None:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _fetch():
             return Preferences.get(qb=client)
@@ -3651,7 +3705,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the tax-agency list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             TaxAgency,
             client=client,
@@ -3665,7 +3719,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             TaxAgency, entity_id, client=client, op="get_tax_agency_by_id", label="TaxAgency"
         )
@@ -3684,7 +3738,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the tax-code list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             TaxCode,
             client=client,
@@ -3698,7 +3752,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             TaxCode, entity_id, client=client, op="get_tax_code_by_id", label="TaxCode"
         )
@@ -3717,7 +3771,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the tax-rate list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             TaxRate,
             client=client,
@@ -3731,7 +3785,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             TaxRate, entity_id, client=client, op="get_tax_rate_by_id", label="TaxRate"
         )
@@ -3750,7 +3804,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the company-currency list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             CompanyCurrency,
             client=client,
@@ -3764,7 +3818,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             CompanyCurrency, entity_id, client=client, op="get_company_currency_by_id", label="CompanyCurrency"
         )
@@ -3787,7 +3841,7 @@ class QBOService:
         cursor that cannot work.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_whole_with_signal(
             ExchangeRate, client=client, op="get_exchange_rates", limit=max_results
         )
@@ -3806,7 +3860,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the payment-method list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             PaymentMethod,
             client=client,
@@ -3820,7 +3874,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             PaymentMethod, entity_id, client=client, op="get_payment_method_by_id", label="PaymentMethod"
         )
@@ -3840,7 +3894,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the terms list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Term,
             client=client,
@@ -3854,7 +3908,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Term, entity_id, client=client, op="get_term_by_id", label="Term"
         )
@@ -3874,7 +3928,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the tracking-class list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             TrackingClass,
             client=client,
@@ -3888,7 +3942,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             TrackingClass, entity_id, client=client, op="get_class_by_id", label="Class"
         )
@@ -3936,7 +3990,7 @@ class QBOService:
             raise QboBadPayload("Class SubClass must be true exactly when ParentRef is given")
 
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
 
         def _build():
             cls = TrackingClass()
@@ -3967,7 +4021,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the customer-type list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             CustomerType,
             client=client,
@@ -3981,7 +4035,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             CustomerType, entity_id, client=client, op="get_customer_type_by_id", label="CustomerType"
         )
@@ -4000,7 +4054,7 @@ class QBOService:
     ) -> PagedResult:
         """Get one page of the attachment list."""
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_page(
             Attachable,
             client=client,
@@ -4014,7 +4068,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             Attachable, entity_id, client=client, op="get_attachable_by_id", label="Attachment"
         )
@@ -4048,7 +4102,7 @@ class QBOService:
         so the 1000-row ceiling is not near; the signal is what was missing.
         """
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         return await self._fetch_whole_with_signal(
             RecurringTransaction,
             client=client,
@@ -4060,7 +4114,7 @@ class QBOService:
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
         company = self._get_company(company_id)
-        client = self._get_client(company)
+        client = await self._client(company)
         result = await self._fetch_by_id(
             RecurringTransaction, entity_id, client=client, op="get_recurring_transaction_by_id", label="RecurringTransaction"
         )
@@ -4082,7 +4136,7 @@ class QBOService:
         """
         # Ensure token is fresh
         if self._needs_refresh(company):
-            self._refresh_token(company)
+            await asyncio.to_thread(self._ensure_fresh_token, company)
 
         base_url = (
             "https://sandbox-quickbooks.api.intuit.com"

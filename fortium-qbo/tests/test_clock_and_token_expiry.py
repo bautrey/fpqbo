@@ -210,15 +210,15 @@ def test_the_scheduler_selects_the_same_companies_either_column_type(monkeypatch
         return dt if aware else dt.replace(tzinfo=None)
 
     due = SimpleNamespace(
-        code="DUE", token_status="active", refresh_token="r",
+        id=1, code="DUE", token_status="active", refresh_token="r",
         token_expires_at=stamp(utcnow() + timedelta(minutes=5)),
     )
     not_due = SimpleNamespace(
-        code="NOT-DUE", token_status="active", refresh_token="r",
+        id=2, code="NOT-DUE", token_status="active", refresh_token="r",
         token_expires_at=stamp(utcnow() + timedelta(hours=6)),
     )
     never_connected = SimpleNamespace(
-        code="NO-EXPIRY", token_status="active", refresh_token="r",
+        id=3, code="NO-EXPIRY", token_status="active", refresh_token="r",
         token_expires_at=None,
     )
 
@@ -236,16 +236,13 @@ def test_the_scheduler_selects_the_same_companies_either_column_type(monkeypatch
     refreshed = []
 
     # The real call, found by reading the loop rather than guessing: the
-    # scheduler does `qbo_service._refresh_token(company)`. The first version
+    # scheduler's `refresh_if` does `self._refresh_token(company)`. The first version
     # of this test patched a `_refresh_company_token` that does not exist,
     # with raising=False, so the patch bound nothing, `refreshed` stayed empty
     # and every assertion below passed for free. Patch what is called, and
     # assert the positive case, or the test cannot fail.
     from app.services.qbo_service import QBOService
 
-    monkeypatch.setattr(
-        QBOService, "__init__", lambda self, db: None, raising=True
-    )
     monkeypatch.setattr(
         QBOService, "_refresh_token",
         lambda self, c: refreshed.append(c.code),

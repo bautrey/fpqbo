@@ -201,7 +201,7 @@ def test_request_sessions_do_not_reload_rows_after_commit():
 
 
 @pytest.mark.parametrize("job", ["_refresh_expiring_tokens", "refresh_all_now"])
-def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
+def test_scheduler_touches_the_database_and_intuit_off_the_event_loop(monkeypatch, job):
     # A burst can hold every pooled connection; a checkout on the loop would
     # then freeze the process for the pool timeout, /health included.
     import threading
@@ -209,12 +209,18 @@ def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
     from types import SimpleNamespace
 
     from app.services import token_refresh_scheduler as mod
+    from app.services.qbo_service import QBOService
     from app.utils.clock import utcnow
 
     loop_thread = threading.current_thread()
     events = []
+
+    def note(name):
+        on_loop = threading.current_thread() is loop_thread
+        events.append((name, "loop" if on_loop else "thread"))
+
     company = SimpleNamespace(
-        code="SBX-1", token_status="active", refresh_token="r",
+        id=1, code="SBX-1", token_status="active", refresh_token="r",
         token_expires_at=utcnow() + timedelta(minutes=1),
     )
 
@@ -223,55 +229,92 @@ def test_scheduler_checks_connections_out_off_the_event_loop(monkeypatch, job):
             return self
 
         def all(self):
+            note("query")
             return [company]
 
     class _Session:
         def __init__(self, **kw):
-            events.append(("session", kw.get("expire_on_commit", True)))
-            self.pinned = False
+            assert kw == {"expire_on_commit": False}
 
         def connection(self):
-            on_loop = threading.current_thread() is loop_thread
-            events.append(("connection", "loop" if on_loop else "thread"))
-            self.pinned = not on_loop
+            note("connection")
 
         def refresh(self, obj):
-            on_loop = threading.current_thread() is loop_thread
-            events.append(("reload", "loop" if on_loop else "thread", self.pinned))
+            note("reload")
 
         def query(self, *a):
-            events.append(("query", self.pinned))
             return _Query()
 
         def close(self):
-            pass
+            note("close")
 
-    class _Service:
-        def __init__(self, db):
-            self.db = db
-
+    class _Service(QBOService):
         def _refresh_token(self, c):
-            events.append(("refresh", self.db.pinned))
-            self.db.pinned = False  # a commit hands the connection back
+            note("refresh")
 
     monkeypatch.setattr(mod, "SessionLocal", _Session)
     monkeypatch.setattr(mod, "QBOService", _Service)
-    sched = mod.TokenRefreshScheduler()
-    asyncio.run(getattr(sched, job)())
+    asyncio.run(getattr(mod.TokenRefreshScheduler(), job)())
 
-    assert ("session", False) in events, events
-    assert ("connection", "loop") not in events, events
-    uses = [e for e in events if e[0] in ("query", "refresh")]
-    assert uses and all(pinned for _, pinned in uses), events
-    # Each refresh works from a row re-read just before it, on the loop over a
-    # connection checked out in a thread. A read in the thread could run while
-    # a request's refresh (on the loop) commits, and then spend the token that
-    # refresh rotated away.
-    refreshes = [i for i, e in enumerate(events) if e[0] == "refresh"]
-    assert refreshes, events
-    for i in refreshes:
-        assert events[i - 2] == ("connection", "thread"), events
-        assert events[i - 1] == ("reload", "loop", True), events
+    names = [name for name, _ in events]
+    assert names[:4] == ["query", "connection", "reload", "refresh"], events
+    assert names[-1] == "close", events
+    assert {where for _, where in events} == {"thread"}, events
+
+
+def test_a_shutdown_during_a_pool_wait_strands_no_connection(monkeypatch, tmp_path):
+    # Cancelling the job used to close its session while a worker thread was
+    # still waiting for a connection, which the thread then checked out for good.
+    import threading
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import QueuePool
+
+    from app.models.qbo_company import QboCompany
+    from app.services import token_refresh_scheduler as mod
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'c.db'}", poolclass=QueuePool, pool_size=1,
+        max_overflow=0, pool_timeout=5, connect_args={"check_same_thread": False},
+    )
+    QboCompany.__table__.create(engine)
+    waiting = threading.Event()
+
+    class _Session(sessionmaker(bind=engine).class_):
+        def __init__(self, **kw):
+            super().__init__(bind=engine, **kw)
+
+        def connection(self, *a, **k):
+            waiting.set()
+            return super().connection(*a, **k)
+
+        def query(self, *a, **k):
+            waiting.set()
+            return super().query(*a, **k)
+
+    monkeypatch.setattr(mod, "SessionLocal", _Session)
+    held = engine.connect()
+
+    async def go():
+        task = asyncio.create_task(mod.TokenRefreshScheduler()._refresh_expiring_tokens())
+        while not waiting.is_set():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        held.close()
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if engine.pool.checkedout() == 0:
+                await asyncio.sleep(0.1)
+                break
+
+    try:
+        asyncio.run(go())
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("job", ["_refresh_expiring_tokens", "refresh_all_now"])
@@ -280,10 +323,11 @@ def test_scheduler_skips_a_company_disconnected_while_it_waited(monkeypatch, job
     from types import SimpleNamespace
 
     from app.services import token_refresh_scheduler as mod
+    from app.services.qbo_service import QBOService
     from app.utils.clock import utcnow
 
     company = SimpleNamespace(
-        code="SBX-1", token_status="active", refresh_token="r",
+        id=1, code="SBX-1", token_status="active", refresh_token="r",
         token_expires_at=utcnow() + timedelta(minutes=1),
     )
     refreshed = []
@@ -312,16 +356,14 @@ def test_scheduler_skips_a_company_disconnected_while_it_waited(monkeypatch, job
         def close(self):
             pass
 
-    class _Service:
-        def __init__(self, db):
-            pass
-
+    class _Service(QBOService):
         def _refresh_token(self, c):
             refreshed.append(c.code)
 
     monkeypatch.setattr(mod, "SessionLocal", _Session)
     monkeypatch.setattr(mod, "QBOService", _Service)
     asyncio.run(getattr(mod.TokenRefreshScheduler(), job)())
+    assert company.token_status == "disconnected", "the row was never re-read"
     assert refreshed == []
 
 
