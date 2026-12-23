@@ -114,13 +114,16 @@ class TokenRefreshScheduler:
                 QboCompany.token_status.in_(REFRESHABLE_STATUSES),
                 QboCompany.refresh_token.isnot(None),
             ).all()
-            # NULL expiry stays excluded, matching what the SQL `<=` did.
-            companies = [
-                c
-                for c in candidates
-                if c.token_expires_at is not None
-                and as_utc(c.token_expires_at) <= threshold
-            ]
+
+            def due(c: QboCompany) -> bool:
+                if c.token_status not in REFRESHABLE_STATUSES or c.refresh_token is None:
+                    return False
+                if c.token_status != "active":
+                    return True  # refused: every cycle, however fresh its access token
+                # NULL expiry stays excluded, matching what the SQL `<=` did.
+                return c.token_expires_at is not None and as_utc(c.token_expires_at) <= threshold
+
+            companies = [c for c in candidates if due(c)]
 
             if not companies:
                 logger.debug("No tokens need refresh")
@@ -135,13 +138,7 @@ class TokenRefreshScheduler:
                     # While this job waited, a request may have refreshed the
                     # company or an admin disconnected it: decide on the row
                     # as it is now.
-                    if qbo_service.refresh_if(
-                        company,
-                        lambda c: c.token_status in REFRESHABLE_STATUSES
-                        and c.refresh_token is not None
-                        and c.token_expires_at is not None
-                        and as_utc(c.token_expires_at) <= threshold,
-                    ):
+                    if qbo_service.refresh_if(company, due):
                         logger.info(f"Proactively refreshed token for {company.code}")
                 except Exception as e:
                     logger.error(f"Failed to refresh token for {company.code}: {e}")

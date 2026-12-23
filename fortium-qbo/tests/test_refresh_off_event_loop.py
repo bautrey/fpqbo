@@ -737,12 +737,18 @@ def test_a_request_marks_the_refresh_failed_only_when_intuit_refuses_the_token(
 ALERT = "QuickBooks connection needs reconnecting: company=SBX-1"
 
 
+@pytest.mark.parametrize("expires_in", [-60, 55 * 60, None], ids=["lapsed", "fresh", "unknown"])
 @pytest.mark.parametrize("status", ["refresh_failed", "expired"])
 def test_the_scheduler_repeats_the_alert_until_someone_reconnects(
-    world, monkeypatch, caplog, status
+    world, monkeypatch, caplog, status, expires_in
 ):
+    # A refusal can come while the access token still works: a manual refresh, say.
     with world.Session() as db:
-        db.get(QboCompany, 1).token_status = status
+        company = db.get(QboCompany, 1)
+        company.token_status = status
+        company.token_expires_at = (
+            None if expires_in is None else utcnow() + timedelta(seconds=expires_in)
+        )
         db.commit()
     _token_endpoint(monkeypatch, _answers(400, b'{"error": "invalid_grant"}'))
 
