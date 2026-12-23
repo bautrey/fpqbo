@@ -5,6 +5,7 @@ import logging
 import random
 import re
 import secrets
+import threading
 
 import httpx
 from fastapi import APIRouter, Request
@@ -15,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.database import SessionLocal
+from app.exceptions import QboUnavailable
 from app.models import AdminUser
 from app.models.qbo_company import QboCompany
 from app.services.intuit_auth import AuthClient, refresh_lock
@@ -212,11 +214,17 @@ async def _fetch_company_name(
         return "Unknown Company"
 
 
+# One save at a time: realm_id has no unique constraint, so two callbacks for
+# a new company could both insert it.
+_save_lock = threading.Lock()
+
+
 def _save_company(
     realm_id: str, company_name: str, region: str, is_sandbox: bool, auth_client: AuthClient
 ) -> bool:
     """Create or update the company with its new tokens; False if the save failed."""
     db = SessionLocal(expire_on_commit=False)
+    _save_lock.acquire()
     try:
         # Check for existing company
         existing = db.query(QboCompany).filter(
@@ -267,6 +275,7 @@ def _save_company(
         return False
     finally:
         db.close()
+        _save_lock.release()
 
 
 @router.get("/api/qbo/connect")
@@ -331,7 +340,10 @@ def qbo_connect(request: Request, region: str = "US", sandbox: bool = False):
     request.session["qbo_oauth_sandbox"] = sandbox
 
     # Build authorization URL
-    auth_client = _get_intuit_auth_client(region=region, is_sandbox=sandbox)
+    try:
+        auth_client = _get_intuit_auth_client(region=region, is_sandbox=sandbox)
+    except QboUnavailable as e:
+        return _error_response(e.detail, 503)
     if not auth_client:
         return _error_response(f"Failed to create auth client for {env_label}")
 
@@ -578,6 +590,7 @@ def _refresh_locked(db, company: QboCompany) -> dict:
             "reconnect_required": True,
         }
 
+    auth_client = None
     try:
         # Refresh token using Intuit AuthClient with region/environment-specific credentials
         auth_client = _get_intuit_auth_client(
@@ -612,6 +625,11 @@ def _refresh_locked(db, company: QboCompany) -> dict:
 
     except Exception as e:
         logger.error(f"Token refresh failed for {company.code}: {e}", exc_info=True)
+
+        # Requests queued on the lock fail with this one instead of repeating it.
+        refresh_lock(company.id).failures += 1
+        if auth_client is None:
+            raise  # Intuit never saw the token, so it is not expired
 
         # Mark as expired if refresh fails
         company.token_status = "expired"

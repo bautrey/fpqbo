@@ -545,6 +545,7 @@ def test_intuit_calls_have_a_timeout(monkeypatch):
     # lock for good.
     import requests
 
+    from app.exceptions import QboUnavailable
     from app.services.intuit_auth import AuthClient
 
     seen = []
@@ -554,12 +555,128 @@ def test_intuit_calls_have_a_timeout(monkeypatch):
         raise requests.ConnectionError("stop here")
 
     monkeypatch.setattr(requests.Session, "request", _request)
-    with pytest.raises(requests.ConnectionError):
+    with pytest.raises(QboUnavailable):
         AuthClient(
             client_id="i", client_secret="s", environment="production",
             redirect_uri="https://example.invalid",
         )
     assert seen and seen[0]
+
+
+def _timed_out(self, method, url, **kw):
+    import requests
+
+    raise requests.ReadTimeout("discovery timed out")
+
+
+def _refused(self, method, url, **kw):
+    import requests
+
+    response = requests.Response()
+    response.status_code = 502
+    response._content = b"bad gateway"
+    return response
+
+
+@pytest.fixture(params=[_timed_out, _refused])
+def no_discovery(request, world, monkeypatch):
+    """The real AuthClient, whose constructor cannot fetch the discovery document."""
+    import requests
+
+    from app.routers import qbo_oauth
+    from app.services import intuit_auth, qbo_service
+
+    for mod in (qbo_service, qbo_oauth):
+        monkeypatch.setattr(mod, "AuthClient", intuit_auth.AuthClient)
+    monkeypatch.setattr(requests.Session, "request", request.param)
+    return world
+
+
+@pytest.mark.parametrize("token_age", [timedelta(hours=1), timedelta(minutes=-1)])
+def test_a_failed_discovery_fetch_answers_503(app, no_discovery, token_age):
+    with no_discovery.Session() as db:
+        db.get(QboCompany, 1).token_expires_at = utcnow() + token_age
+        db.commit()
+
+    def _db():
+        with no_discovery.Session(expire_on_commit=False) as db:
+            yield db
+
+    app.dependency_overrides[get_db] = _db
+    app.dependency_overrides[verify_api_key] = lambda: SimpleNamespace(company_id=1)
+
+    async def go():
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            return await client.get("/api/vendors/1?company_id=1")
+
+    assert asyncio.run(go()).status_code == 503
+    assert no_discovery.row().token_status == "active", "the token was never tried"
+
+
+def test_connect_shows_the_error_page_when_discovery_fails(app, no_discovery, monkeypatch):
+    from app.routers import qbo_oauth
+
+    monkeypatch.setattr(qbo_oauth.settings, "qbo_us_configured", True, raising=False)
+
+    async def go():
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            return await client.get("/api/qbo/connect")
+
+    response = asyncio.run(go())
+    assert response.status_code == 503
+    assert "QuickBooks Connection Error" in response.text
+
+
+def test_a_manual_refresh_without_discovery_leaves_the_company_active(no_discovery):
+    from app.routers import qbo_oauth
+
+    result = qbo_oauth.refresh_company_token(SimpleNamespace(), 1)
+    assert (result["success"], result["reconnect_required"]) == (False, False), result
+    assert no_discovery.row().token_status == "active", "the token was never tried"
+
+
+def test_a_request_queued_behind_a_failed_manual_refresh_does_not_retry_it(world):
+    from app.exceptions import QboUnavailable
+    from app.routers import qbo_oauth
+
+    world.intuit.live = "somebody else's"  # Intuit refuses the stored token
+    manual = threading.Thread(
+        target=qbo_oauth.refresh_company_token, args=(SimpleNamespace(), 1)
+    )
+    manual.start()
+    assert world.intuit.started.wait(5)
+    with pytest.raises(QboUnavailable):
+        _request_refresh(world)
+    manual.join(20)
+    assert len(world.intuit.rejected) == 1
+
+
+def test_two_callbacks_for_a_new_company_create_it_once(world, monkeypatch):
+    # realm_id has no unique constraint, so nothing else stops the second insert.
+    from app.routers import qbo_oauth
+
+    make_code = qbo_oauth._generate_company_code
+
+    def _slow(db, name):
+        time.sleep(0.2)
+        return make_code(db, name)
+
+    monkeypatch.setattr(qbo_oauth, "_generate_company_code", _slow)
+    client = SimpleNamespace(
+        access_token="a", refresh_token="r", expires_in=3600, x_refresh_token_expires_in=60,
+    )
+    saves = [
+        threading.Thread(target=qbo_oauth._save_company, args=("2", "Newco", "US", False, client))
+        for _ in range(2)
+    ]
+    for t in saves:
+        t.start()
+    for t in saves:
+        t.join(20)
+    with world.Session() as db:
+        assert db.query(QboCompany).filter(QboCompany.realm_id == "2").count() == 1
 
 
 def test_require_admin_hands_its_connection_back():

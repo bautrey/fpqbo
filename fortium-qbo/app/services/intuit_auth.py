@@ -1,8 +1,15 @@
 """Intuit OAuth client with a timeout, and the per-company refresh lock."""
 
+import logging
 import threading
 
+import requests
 from intuitlib.client import AuthClient as _IntuitAuthClient
+from intuitlib.exceptions import AuthClientError
+
+from app.exceptions import QboUnavailable
+
+logger = logging.getLogger(__name__)
 
 INTUIT_TIMEOUT_SECONDS = 30
 
@@ -12,8 +19,16 @@ class AuthClient(_IntuitAuthClient):
 
     intuitlib sets none, and its constructor already makes one call (the
     discovery document). A hung call would keep a worker thread, and during a
-    refresh the company's lock, forever.
+    refresh the company's lock, forever. When that first call fails the
+    constructor raises QboUnavailable (503): no token has been tried yet.
     """
+
+    def __init__(self, *args, **kwargs):
+        try:
+            super().__init__(*args, **kwargs)
+        except (requests.RequestException, AuthClientError) as e:
+            logger.error("Intuit's discovery document is unavailable: %s", e)
+            raise QboUnavailable("Intuit is not answering. Try again shortly.") from e
 
     def request(self, method, url, **kwargs):
         kwargs.setdefault("timeout", INTUIT_TIMEOUT_SECONDS)
