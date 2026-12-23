@@ -103,13 +103,14 @@ async def delete_invoice(
     company_id: int = Query(..., description="QBO company ID"),
     qbo: QBOService = Depends(_get_service),
 ) -> dict[str, Any]:
-    """Delete a specific invoice by ID."""
-    try:
-        return await qbo.delete_invoice(company_id, invoice_id)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"QBO API error: {e}")
+    """Delete a specific invoice by ID.
+
+    404 when no such invoice exists, 400 when QuickBooks refuses. After a 500
+    or 503 the invoice may be gone: re-read it before retrying.
+    """
+    return await run_qbo_write(
+        qbo.delete_invoice(company_id, invoice_id), entity="invoice delete", has_body=False
+    )
 
 
 @router.post("/", response_model=dict[str, Any], status_code=201)

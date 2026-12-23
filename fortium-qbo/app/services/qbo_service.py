@@ -2104,50 +2104,38 @@ class QBOService:
     async def delete_bill(
         self, company_id: int, bill_id: int
     ) -> dict[str, Any]:
-        """Delete a bill in QBO.
-
-        Args:
-            company_id: QBO company ID
-            bill_id: QBO Bill ID to delete
-
-        Returns:
-            Deleted Bill as dict
-        """
-        company = self._get_company(company_id)
-        client = await self._client(company)
-
-        def _delete():
-            bill = Bill.get(bill_id, qb=client)
-            if not bill:
-                raise QboNotFound(f"Bill {bill_id} not found")
-            return bill.delete(qb=client)
-
-        result = await asyncio.to_thread(_delete)
-        return result.to_dict() if hasattr(result, 'to_dict') else {"Id": str(bill_id), "status": "Deleted"}
+        """Delete a bill in QBO. See `_delete_confirmed`."""
+        return await self._delete_confirmed(Bill, company_id, bill_id, label="Bill")
 
     async def delete_invoice(
         self, company_id: int, invoice_id: int
     ) -> dict[str, Any]:
-        """Delete an invoice in QBO.
+        """Delete an invoice in QBO. See `_delete_confirmed`."""
+        return await self._delete_confirmed(Invoice, company_id, invoice_id, label="Invoice")
 
-        Args:
-            company_id: QBO company ID
-            invoice_id: QBO Invoice ID to delete
+    async def _delete_confirmed(
+        self, entity, company_id: int, entity_id: int, *, label: str
+    ) -> dict[str, Any]:
+        """Delete one record, answering "Deleted" only when QuickBooks answered.
 
-        Returns:
-            Deleted Invoice as dict
+        Raises:
+            QboNotFound: no such record; nothing was deleted.
+            QboUnavailable: the SDK returned None, meaning QuickBooks sent a
+                Fault with no errors in it, so the outcome is unknown (#130).
         """
         company = self._get_company(company_id)
         client = await self._client(company)
-
-        def _delete():
-            invoice = Invoice.get(invoice_id, qb=client)
-            if not invoice:
-                raise QboNotFound(f"Invoice {invoice_id} not found")
-            return invoice.delete(qb=client)
-
-        result = await asyncio.to_thread(_delete)
-        return result.to_dict() if hasattr(result, 'to_dict') else {"Id": str(invoice_id), "status": "Deleted"}
+        existing = await self._fetch_by_id(
+            entity, entity_id, client=client, op=f"delete_{label.lower()}_fetch", label=label
+        )
+        # asyncio.to_thread, not _to_thread_with_retry: a delete is not idempotent.
+        if not await asyncio.to_thread(existing.delete, qb=client):
+            logger.error("QBO %s %s delete got no answer; outcome unknown", label, entity_id)
+            raise QboUnavailable(
+                f"QuickBooks sent no usable answer to the delete of {label} {entity_id}, "
+                "so whether it was deleted is unknown. Re-read it before retrying."
+            )
+        return {"Id": str(entity_id), "status": "Deleted"}
 
     async def create_invoice(
         self, company_id: int, invoice_data: dict[str, Any],
@@ -3090,11 +3078,12 @@ class QBOService:
         company = self._get_company(company_id)
         client = await self._client(company)
 
-        def _void():
-            je = JournalEntry.get(entity_id, qb=client)
-            if not je:
-                raise QboNotFound(f"JournalEntry {entity_id} not found")
+        je = await self._fetch_by_id(
+            JournalEntry, entity_id, client=client,
+            op="void_journal_entry_fetch", label="JournalEntry",
+        )
 
+        def _void():
             url = "{0}/company/{1}/journalentry".format(client.api_url, client.company_id)
             payload = {
                 "Id": str(je.Id),
@@ -3431,8 +3420,7 @@ class QBOService:
         # reached QuickBooks with the credit in hand.
         #
         # ReadMixin.get() returns from_json(...) or raises; it never returns a
-        # falsy object. delete_bill's `if not bill:` guard is dead code for
-        # exactly that reason and is deliberately not copied here.
+        # falsy object, so an `if not existing:` guard here would be dead code.
         try:
             existing = await self._to_thread_with_retry(
                 _fetch, op="delete_vendor_credit_fetch"

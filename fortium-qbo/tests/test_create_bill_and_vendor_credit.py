@@ -651,7 +651,7 @@ def test_delete_invoice_success(monkeypatch):
     monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
     monkeypatch.setattr(svc, "_get_client", lambda _co: SimpleNamespace())
 
-    fake_invoice = SimpleNamespace(delete=lambda qb=None: None)
+    fake_invoice = SimpleNamespace(delete=lambda qb=None: {"Invoice": {"status": "Deleted"}})
 
     monkeypatch.setattr(
         qbo_service_module.Invoice, "get",
@@ -833,6 +833,25 @@ def test_update_bill_other_validation_error_raises_400(monkeypatch):
         ))
 
     assert exc_info.value.status_code == 400
+
+
+def test_update_bill_throttle_is_503_like_every_other_write():
+    """The SDK raises 3001 as a ValidationException, but it is a retry, not a bad request (#86)."""
+    from fastapi import HTTPException
+    from quickbooks.exceptions import ValidationException
+
+    from app.routers import bills as bills_router
+
+    async def _fake_update(company_id, bill_id, sparse_payload):
+        raise ValidationException("ThrottleExceeded", error_code=3001, detail="")
+
+    with pytest.raises(HTTPException) as exc_info:
+        _run(bills_router.update_bill(
+            bill_id=90458, company_id=1, sparse_payload={"SyncToken": "1"},
+            qbo=SimpleNamespace(update_bill=_fake_update),
+        ))
+
+    assert exc_info.value.status_code == 503
 
 
 def test_update_bill_refusal_is_logged_without_detail(monkeypatch, caplog):

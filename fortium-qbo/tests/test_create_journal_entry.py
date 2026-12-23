@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from quickbooks.exceptions import ObjectNotFoundException
 
 from app.exceptions import QboNotFound
 
@@ -331,10 +332,12 @@ def test_void_journal_entry_not_found(monkeypatch):
     monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
     monkeypatch.setattr(svc, "_get_client", lambda _co: SimpleNamespace())
 
+    # The SDK raises for a missing record; it never returns None.
+    def _missing(cls, _id, qb=None):
+        raise ObjectNotFoundException("Object Not Found", 610, "")
+
     monkeypatch.setattr(
-        qbo_service_module.JournalEntry, "get",
-        classmethod(lambda cls, _id, qb=None: None),
-        raising=True,
+        qbo_service_module.JournalEntry, "get", classmethod(_missing), raising=True
     )
 
     # QboNotFound rather than ValueError since #15 — the status travels with

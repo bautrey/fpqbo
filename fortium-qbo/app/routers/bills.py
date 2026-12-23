@@ -10,7 +10,12 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.dependencies import verify_api_key
 from app.routers._qbo_write import run_qbo_write
-from app.services.qbo_service import QBOService, get_qbo_service, qbo_refusal
+from app.services.qbo_service import (
+    QBO_THROTTLE_EXCEEDED,
+    QBOService,
+    get_qbo_service,
+    qbo_refusal,
+)
 from app.utils.paging import (
     MAX_RESULTS_DESCRIPTION,
     CHANGED_SINCE_DESCRIPTION,
@@ -153,6 +158,8 @@ async def update_bill(
     except HTTPException:
         raise
     except ValidationException as e:
+        if e.error_code == QBO_THROTTLE_EXCEEDED:
+            raise qbo_refusal(e) from e  # 503, logged there
         # Mapped here rather than through qbo_refusal, so log it the same
         # way: code and message, never the detail.
         logger.warning(
@@ -198,13 +205,14 @@ async def delete_bill(
     company_id: int = Query(..., description="QBO company ID"),
     qbo: QBOService = Depends(_get_service),
 ) -> dict[str, Any]:
-    """Delete a specific bill by ID."""
-    try:
-        return await qbo.delete_bill(company_id, bill_id)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"QBO API error: {e}")
+    """Delete a specific bill by ID.
+
+    404 when no such bill exists, 400 when QuickBooks refuses. After a 500 or
+    503 the bill may be gone: re-read it before retrying.
+    """
+    return await run_qbo_write(
+        qbo.delete_bill(company_id, bill_id), entity="bill delete", has_body=False
+    )
 
 
 @router.get("/{bill_id}", response_model=dict[str, Any])

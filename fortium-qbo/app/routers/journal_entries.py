@@ -114,13 +114,16 @@ async def void_journal_entry(
     company_id: int = Query(..., description="QBO company ID"),
     qbo: QBOService = Depends(_get_service),
 ) -> dict[str, Any]:
-    """Void a specific journal entry by ID."""
-    try:
-        return await qbo.void_journal_entry(company_id, entity_id)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"QBO API error: {e}")
+    """Void a specific journal entry by ID.
+
+    404 when no such entry exists, 400 when QuickBooks refuses. After a 500 or
+    503 the entry may be void: re-read it before retrying.
+    """
+    return await run_qbo_write(
+        qbo.void_journal_entry(company_id, entity_id),
+        entity="journal entry void",
+        has_body=False,
+    )
 
 
 @router.get("/{entity_id}", response_model=dict[str, Any])
