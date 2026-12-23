@@ -84,8 +84,9 @@ OTHERS = {
         {"DisplayName": "Renamed"}, "Customer", ["read", "update"]),
     ("PATCH", "/api/invoices/{invoice_id}"): (
         {"EmailStatus": "EmailSent"}, "Invoice", ["read", "update"]),
+    # The body's own Id must lose to the one in the path.
     ("POST", "/api/bills/{bill_id}"): (
-        {"SyncToken": "7", "PrivateNote": "x"}, "Bill", ["update"]),
+        {"Id": "1", "SyncToken": "7", "PrivateNote": "x"}, "Bill", ["update"]),
     ("GET", "/api/invoices/{invoice_id}/pdf"): (None, "Invoice", ["pdf"]),
 }
 
