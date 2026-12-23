@@ -569,16 +569,23 @@ def _timed_out(self, method, url, **kw):
     raise requests.ReadTimeout("discovery timed out")
 
 
-def _refused(self, method, url, **kw):
-    import requests
+def _answers(status, content):
+    def request(self, method, url, **kw):
+        import requests
 
-    response = requests.Response()
-    response.status_code = 502
-    response._content = b"bad gateway"
-    return response
+        response = requests.Response()
+        response.status_code = status
+        response._content = content
+        return response
+
+    return request
 
 
-@pytest.fixture(params=[_timed_out, _refused])
+_bad_gateway = _answers(502, b"bad gateway")
+_forbidden = _answers(403, b"forbidden")
+
+
+@pytest.fixture(params=[_timed_out, _bad_gateway, _forbidden])
 def no_discovery(request, world, monkeypatch):
     """The real AuthClient, whose constructor cannot fetch the discovery document."""
     import requests
@@ -644,6 +651,62 @@ def test_a_manual_refresh_without_discovery_leaves_the_company_active(no_discove
     result = qbo_oauth.refresh_company_token(SimpleNamespace(), 1)
     assert (result["success"], result["reconnect_required"]) == (False, False), result
     assert no_discovery.row().token_status == "active", "the token was never tried"
+
+
+def _token_endpoint(monkeypatch, answer):
+    """The real AuthClient: discovery works, and `answer` handles every POST."""
+    import json
+
+    import requests
+
+    from app.routers import qbo_oauth
+    from app.services import intuit_auth
+
+    keys = (
+        "authorization_endpoint", "token_endpoint", "revocation_endpoint",
+        "userinfo_endpoint", "issuer", "jwks_uri",
+    )
+    discovery = _answers(200, json.dumps({k: "https://example.invalid" for k in keys}).encode())
+
+    def _request(self, method, url, **kw):
+        return (answer if method == "POST" else discovery)(self, method, url, **kw)
+
+    monkeypatch.setattr(qbo_oauth, "AuthClient", intuit_auth.AuthClient)
+    monkeypatch.setattr(requests.Session, "request", _request)
+
+
+@pytest.mark.parametrize(
+    "answer, status, reconnect",
+    [
+        (_timed_out, "active", False),
+        (_bad_gateway, "active", False),
+        (_answers(400, b'{"error": "invalid_grant"}'), "expired", True),
+    ],
+)
+def test_a_manual_refresh_expires_the_company_only_when_intuit_refuses_the_token(
+    world, monkeypatch, answer, status, reconnect
+):
+    from app.routers import qbo_oauth
+
+    _token_endpoint(monkeypatch, answer)
+    result = qbo_oauth.refresh_company_token(SimpleNamespace(), 1)
+    assert (result["success"], result["reconnect_required"]) == (False, reconnect), result
+    assert world.row().token_status == status
+
+
+@pytest.mark.parametrize(
+    "answer, status",
+    [(_timed_out, 503), (_bad_gateway, 503), (_answers(400, b"bad code"), 400)],
+)
+def test_the_callback_blames_the_code_only_when_intuit_refuses_it(
+    world, monkeypatch, answer, status
+):
+    from app.routers import qbo_oauth
+
+    _token_endpoint(monkeypatch, answer)
+    request = SimpleNamespace(session={"qbo_oauth_state": "s", "qbo_oauth_region": "US"})
+    response = asyncio.run(qbo_oauth.qbo_callback(request, code="c", state="s", realmId="1"))
+    assert response.status_code == status
 
 
 def test_a_request_queued_behind_a_failed_manual_refresh_does_not_retry_it(world):

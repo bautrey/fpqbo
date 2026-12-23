@@ -17,10 +17,13 @@ INTUIT_TIMEOUT_SECONDS = 30
 class AuthClient(_IntuitAuthClient):
     """intuitlib's client with a timeout on every HTTP call.
 
+    A timeout, a network error or a 5xx raises QboUnavailable (503) from any
+    call. An AuthClientError then means Intuit refused what it was sent.
+
     intuitlib sets none, and its constructor already makes one call (the
     discovery document). A hung call would keep a worker thread, and during a
-    refresh the company's lock, forever. When that first call fails the
-    constructor raises QboUnavailable (503): no token has been tried yet.
+    refresh the company's lock, forever. When that first call is refused the
+    constructor raises QboUnavailable too: no token has been tried yet.
     """
 
     def __init__(self, *args, **kwargs):
@@ -32,7 +35,15 @@ class AuthClient(_IntuitAuthClient):
 
     def request(self, method, url, **kwargs):
         kwargs.setdefault("timeout", INTUIT_TIMEOUT_SECONDS)
-        return super().request(method, url, **kwargs)
+        try:
+            response = super().request(method, url, **kwargs)
+        except requests.RequestException as e:
+            logger.error("Intuit did not answer %s: %s", url, e)
+            raise QboUnavailable("Intuit is not answering. Try again shortly.") from e
+        if response.status_code >= 500:
+            logger.error("Intuit answered %s with %s", url, response.status_code)
+            raise QboUnavailable("Intuit is not answering. Try again shortly.")
+        return response
 
 
 class RefreshLock:

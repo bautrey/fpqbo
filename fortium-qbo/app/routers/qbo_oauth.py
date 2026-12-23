@@ -454,7 +454,7 @@ async def qbo_callback(
             status_code=302,
         )
 
-    except QboUnavailable as e:  # discovery failed; the code was never sent
+    except QboUnavailable as e:  # Intuit never judged the code; already logged
         return _error_response(e.detail, 503)
     except Exception as e:
         logger.error(f"Token exchange error: {e}", exc_info=True)
@@ -592,7 +592,6 @@ def _refresh_locked(db, company: QboCompany) -> dict:
             "reconnect_required": True,
         }
 
-    auth_client = None
     try:
         # Refresh token using Intuit AuthClient with region/environment-specific credentials
         auth_client = _get_intuit_auth_client(
@@ -630,8 +629,8 @@ def _refresh_locked(db, company: QboCompany) -> dict:
 
         # Requests queued on the lock fail with this one instead of repeating it.
         refresh_lock(company.id).failures += 1
-        if auth_client is None:
-            raise  # Intuit never saw the token, so it is not expired
+        if isinstance(e, QboUnavailable):
+            raise  # Intuit never refused the token, so it is not expired
 
         # Mark as expired if refresh fails
         company.token_status = "expired"
