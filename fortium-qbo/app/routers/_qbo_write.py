@@ -4,7 +4,8 @@ Body-taking POST create/update endpoints must distinguish *client* errors (bad
 request → 4xx) from *server* errors (real QBO failures → 5xx), and must log the
 5xx path so genuine failures leave a breadcrumb.
 
-The deletes and voids use it too, with ``has_body=False``. A missing entity
+The deletes and voids use it too, with ``has_body=False`` (the journal entry
+void excepted: it sends nothing and always answers 400). A missing entity
 stays a 404 there: it is `QboNotFound`, an `HTTPException` the guard re-raises
 untouched. The bill update is the one write with a handler of its own.
 

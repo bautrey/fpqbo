@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 import pytest
 
+from quickbooks.exceptions import ObjectNotFoundException
+
 from app.services import qbo_service as qbo_service_module
 from app.services.qbo_service import QBOService
 
@@ -651,13 +653,20 @@ def test_delete_invoice_success(monkeypatch):
     monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
     monkeypatch.setattr(svc, "_get_client", lambda _co: SimpleNamespace())
 
-    fake_invoice = SimpleNamespace(delete=lambda qb=None: {"Invoice": {"status": "Deleted"}})
+    held = {}
 
-    monkeypatch.setattr(
-        qbo_service_module.Invoice, "get",
-        classmethod(lambda cls, _id, qb=None: fake_invoice),
-        raising=True,
-    )
+    def _delete(qb=None):
+        held.clear()
+        return {"Invoice": {"status": "Deleted"}}
+
+    held["91390"] = SimpleNamespace(delete=_delete)
+
+    def _get(cls, entity_id, qb=None):
+        if str(entity_id) not in held:
+            raise ObjectNotFoundException("Object Not Found", 610, "")
+        return held[str(entity_id)]
+
+    monkeypatch.setattr(qbo_service_module.Invoice, "get", classmethod(_get), raising=True)
 
     result = _run(svc.delete_invoice(1, 91390))
 

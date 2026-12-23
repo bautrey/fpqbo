@@ -384,8 +384,9 @@ def test_the_void_is_not_retried_after_a_transient_fault(monkeypatch):
 
     monkeypatch.setattr(_FakeInvoice, "get", classmethod(_flaky_get))
 
-    with pytest.raises(SevereException):
-        _run(svc.void_invoice(1, 81272))
+    # The re-read is a read, so it is retried; the void is not.
+    monkeypatch.setattr("app.services.qbo_service.QBO_RETRY_BACKOFF_SECONDS", (0, 0))
+    assert _run(svc.void_invoice(1, 81272))["TotalAmt"] == 0
     assert _FakeInvoice.calls.count("void") == 1
 
 
@@ -402,7 +403,9 @@ def test_a_610_after_the_void_is_not_reported_as_not_found(monkeypatch):
 
     monkeypatch.setattr(_FakeInvoice, "get", classmethod(_vanishing_get))
 
-    with pytest.raises(ObjectNotFoundException) as caught:
+    from app.exceptions import QboUnavailable
+
+    with pytest.raises(QboUnavailable) as caught:
         _run(svc.void_invoice(1, 81272))
     assert not isinstance(caught.value, QboNotFound)
 

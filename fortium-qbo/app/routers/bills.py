@@ -150,7 +150,9 @@ async def update_bill(
 
     Errors:
     - 409 when QBO reports a SyncToken mismatch (error code 5310)
-    - 500 for other QBO errors
+    - 400 when QBO refuses the update
+    - 503 for a throttle or a lost answer, 500 for other QBO errors: re-read
+      the bill before retrying
     """
     logger.info(f"Updating bill {bill_id} for company_id={company_id}")
     try:
@@ -207,8 +209,8 @@ async def delete_bill(
 ) -> dict[str, Any]:
     """Delete a specific bill by ID.
 
-    404 when no such bill exists, 400 when QuickBooks refuses. After a 500 or
-    503 the bill may be gone: re-read it before retrying.
+    200 once a re-read shows it gone. 404 when no such bill exists, 400 when
+    QuickBooks refuses. After a 500 or 503, re-read it before retrying.
     """
     return await run_qbo_write(
         qbo.delete_bill(company_id, bill_id), entity="bill delete", has_body=False

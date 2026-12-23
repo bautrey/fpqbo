@@ -135,12 +135,12 @@ async def delete_journal_entry(
 ) -> dict[str, Any]:
     """Delete a journal entry in QBO.
 
-    404 when no such entry exists, 400 when QuickBooks refuses. After a 500 or
-    503 the entry may be gone: re-read it before retrying.
+    200 once a re-read shows it gone. 404 when no such entry exists, 400 when
+    QuickBooks refuses. After a 500 or 503, re-read it before retrying.
     """
     return await run_qbo_write(
         qbo.delete_journal_entry(company_id, entity_id),
-        entity="journal entry",
+        entity="journal entry delete",
         has_body=False,
     )
 

@@ -105,8 +105,8 @@ async def delete_invoice(
 ) -> dict[str, Any]:
     """Delete a specific invoice by ID.
 
-    404 when no such invoice exists, 400 when QuickBooks refuses. After a 500
-    or 503 the invoice may be gone: re-read it before retrying.
+    200 once a re-read shows it gone. 404 when no such invoice exists, 400 when
+    QuickBooks refuses. After a 500 or 503, re-read it before retrying.
     """
     return await run_qbo_write(
         qbo.delete_invoice(company_id, invoice_id), entity="invoice delete", has_body=False

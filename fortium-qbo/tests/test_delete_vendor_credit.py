@@ -103,6 +103,8 @@ def _service(monkeypatch, credit=None, get_raises=None, probe=None):
             probe.fetched_ids.append(entity_id)
             if get_raises is not None:
                 raise get_raises
+            if credit.delete_calls and credit._raises is None and credit._response:
+                raise ObjectNotFoundException("Object Not Found", error_code=610, detail="")
             return credit
 
     monkeypatch.setattr(qbo_service_module, "VendorCredit", _FakeVendorCredit)
@@ -237,10 +239,10 @@ def test_a_TRANSIENT_fault_on_the_delete_is_still_issued_only_once(monkeypatch):
     # this test exists to catch.
     monkeypatch.delattr(svc, "_to_thread_with_retry", raising=False)
 
-    with pytest.raises(QuickbooksException) as exc:
+    # The credit is still there when re-read, so the caller hears 503.
+    with pytest.raises(QboUnavailable):
         _run(svc.delete_vendor_credit(1, 96159))
 
-    assert exc.value.error_code == 10000
     assert credit.delete_calls == 1, (
         f"the delete was issued {credit.delete_calls} times on a transient "
         "fault — a retry here can delete a second record after the first "
@@ -325,11 +327,11 @@ def test_a_swallowed_quickbooks_fault_is_never_reported_as_deleted(monkeypatch):
         _run(svc.delete_vendor_credit(1, 96159))
 
     # The two things the caller has to be able to act on: which credit, and
-    # that the outcome is genuinely unknown rather than a success or a failure.
+    # that QuickBooks still holds it.
     assert exc.value.status_code == 503
     detail = str(exc.value.detail).lower()
     assert "96159" in detail
-    assert "unknown" in detail
+    assert "still in quickbooks" in detail
 
 
 def test_the_swallowed_fault_really_is_what_the_sdk_produces():
@@ -362,7 +364,7 @@ def test_the_credit_the_caller_named_is_the_one_fetched_and_deleted(monkeypatch)
 
     _run(svc.delete_vendor_credit(1, 96159))
 
-    assert probe.fetched_ids == [96159]
+    assert probe.fetched_ids == [96159, 96159], "fetch, then re-read the same id"
     assert credit.delete_calls == 1
 
 
