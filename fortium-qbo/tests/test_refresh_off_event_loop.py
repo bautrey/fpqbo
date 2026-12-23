@@ -765,6 +765,42 @@ def test_a_company_whose_token_works_again_heals_itself(world, refresh, status):
     assert (world.intuit.refreshes, world.row().token_status) == (1, "active")
 
 
+@pytest.mark.parametrize("refresh", ["request", "manual"])
+def test_a_failed_save_never_shows_the_tokens(tmp_path, world, monkeypatch, caplog, refresh):
+    # SQLAlchemy's error text lists the values it was saving, unless told not to.
+    from sqlalchemy import text
+
+    from app import database
+    from app.exceptions import QboUnavailable
+    from app.routers import qbo_oauth
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'c.db'}",
+        connect_args={"check_same_thread": False},
+        hide_parameters=database.engine.hide_parameters,
+    )
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TRIGGER no_save BEFORE UPDATE ON qbo_companies "
+            "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        ))
+    world.Session.configure(bind=engine)
+    world.intuit.live = "r0"
+
+    if refresh == "request":
+        with pytest.raises(QboUnavailable) as failed:
+            _request_refresh(world)
+        shown = failed.value.detail
+    else:
+        shown = qbo_oauth.refresh_company_token(SimpleNamespace(), 1)["message"]
+        assert "disk full" not in shown
+    engine.dispose()
+
+    assert world.intuit.refreshes == 1 and "disk full" in caplog.text, "the save never failed"
+    for token in ("'a1'", "'r1'"):
+        assert token not in caplog.text + shown
+
+
 def test_a_failed_save_does_not_ask_for_a_reconnect(world, monkeypatch, caplog):
     from sqlalchemy.orm import Session
 

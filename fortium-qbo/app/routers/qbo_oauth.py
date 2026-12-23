@@ -577,7 +577,8 @@ def refresh_company_token(request: Request, company_id: int):
     except Exception as e:
         logger.error(f"Error refreshing company token: {e}", exc_info=True)
         db.rollback()
-        return {"success": False, "message": f"Error: {str(e)}", "reconnect_required": False}
+        message = e.detail if isinstance(e, QboUnavailable) else "Token refresh failed. Try again shortly."
+        return {"success": False, "message": message, "reconnect_required": False}
     finally:
         db.close()
 

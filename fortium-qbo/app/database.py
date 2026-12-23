@@ -75,6 +75,9 @@ def _get_engine_kwargs() -> dict:
 engine = create_engine(
     resolve_database_url(settings.database_url),
     echo=settings.debug,
+    # A failed save would otherwise print the values it was saving, OAuth tokens
+    # included, in the error text that callers log.
+    hide_parameters=True,
     **_get_engine_kwargs(),
 )
 
