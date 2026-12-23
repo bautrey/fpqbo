@@ -308,16 +308,17 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
 # `expired` and `refresh_failed` are deliberately NOT here, and the reason is
 # worth keeping because the obvious change is wrong. Both are written by a bare
 # `except Exception` around a refresh — qbo_oauth.py's manual-refresh handler
-# and _refresh_token respectively — so a single transient Intuit blip sets
-# them. Nothing automatic clears either one: the scheduler only refreshes
-# `active`, and refresh_all_now only `active` and `refresh_failed`. Gating here
-# on `expired` therefore converts one bad network moment into a permanent 409
-# for that company, destroying the self-heal it used to have — a request would
-# reach _get_client, find the token stale, refresh it, and set `active` again.
+# and _refresh_token respectively. An Intuit outage skips it (QboUnavailable),
+# but a failed save still sets them. Nothing scheduled clears either one: the
+# scheduler only refreshes `active`, and refresh_all_now only `active` and
+# `refresh_failed`. Gating here on `expired` would therefore turn one bad
+# moment into a permanent 409 for that company, destroying the self-heal: a
+# request reaches _get_client, finds the token stale, refreshes it, and sets
+# `active` again.
 #
 # Leaving them out costs nothing in signal. A company whose token really is
 # dead still attempts the refresh, that refresh still fails, and the raise site
-# answers QboCompanyDisconnected (409) with the reason. The status arrives from
+# answers QboUnavailable (503) with the reason. The status arrives from
 # where the evidence is, rather than from a flag that may be stale.
 RECONNECT_REQUIRED_STATUSES = frozenset({"disconnected"})
 
@@ -844,6 +845,11 @@ class QBOService:
             self.db.commit()
             logger.info(f"Refreshed token for company {code}")
 
+        except QboUnavailable:
+            # Intuit never refused the token. Leave the status alone, so the
+            # scheduler tries this company again.
+            logger.error("Intuit did not answer the refresh for %s", code)
+            raise
         except Exception as e:
             # Log the error with details
             logger.error(f"Token refresh failed for company {code}: {e}")
@@ -863,21 +869,8 @@ class QBOService:
                 logger.error(f"Failed to update token_status: {db_error}")
                 self.db.rollback()
 
-            # 503, which is what this PR specified and was reviewed against.
-            #
-            # A pass of this review changed it to 409 "reconnect this company",
-            # on the reasoning that the message already says so. That was
-            # wrong, for a reason worth leaving here: the `except Exception`
-            # above catches every failure, including requests.ConnectionError,
-            # Timeout and an Intuit 5xx. Labelling those 409 pages a human to
-            # perform an OAuth reconnect on a company whose authorization is
-            # perfectly good. 503 covers the transient case honestly and is
-            # still the fix that matters — before this PR all of it was a 404.
-            #
-            # Separating the two properly means asking _is_transient_qbo_error
-            # here and answering 409 only for a genuinely dead grant. That is
-            # a real improvement and it is filed, not smuggled in at the end
-            # of a review with nobody left to look at it.
+            # Still a 503: this also catches a failed save, which reconnecting
+            # does not fix. Answering 409 for a dead grant alone is #23.
             raise QboUnavailable(
                 f"Token refresh failed for {code}. "
                 f"Please reconnect at /admin/companies. Error: {e}"

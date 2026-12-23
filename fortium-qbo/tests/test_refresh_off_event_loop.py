@@ -583,6 +583,7 @@ def _answers(status, content):
 
 _bad_gateway = _answers(502, b"bad gateway")
 _forbidden = _answers(403, b"forbidden")
+_throttled = _answers(429, b"slow down")
 
 
 @pytest.fixture(params=[_timed_out, _bad_gateway, _forbidden])
@@ -660,7 +661,7 @@ def _token_endpoint(monkeypatch, answer):
     import requests
 
     from app.routers import qbo_oauth
-    from app.services import intuit_auth
+    from app.services import intuit_auth, qbo_service
 
     keys = (
         "authorization_endpoint", "token_endpoint", "revocation_endpoint",
@@ -671,7 +672,8 @@ def _token_endpoint(monkeypatch, answer):
     def _request(self, method, url, **kw):
         return (answer if method == "POST" else discovery)(self, method, url, **kw)
 
-    monkeypatch.setattr(qbo_oauth, "AuthClient", intuit_auth.AuthClient)
+    for mod in (qbo_service, qbo_oauth):
+        monkeypatch.setattr(mod, "AuthClient", intuit_auth.AuthClient)
     monkeypatch.setattr(requests.Session, "request", _request)
 
 
@@ -680,6 +682,7 @@ def _token_endpoint(monkeypatch, answer):
     [
         (_timed_out, "active", False),
         (_bad_gateway, "active", False),
+        (_throttled, "active", False),
         (_answers(400, b'{"error": "invalid_grant"}'), "expired", True),
     ],
 )
@@ -695,8 +698,31 @@ def test_a_manual_refresh_expires_the_company_only_when_intuit_refuses_the_token
 
 
 @pytest.mark.parametrize(
+    "answer, status, logged",
+    [
+        (_timed_out, "active", "timed out"),
+        (_bad_gateway, "active", "bad gateway"),
+        (_throttled, "active", "slow down"),
+        (_answers(400, b'{"error": "invalid_grant"}'), "refresh_failed", "invalid_grant"),
+    ],
+)
+def test_a_request_marks_the_refresh_failed_only_when_intuit_refuses_the_token(
+    world, monkeypatch, caplog, answer, status, logged
+):
+    # The scheduler skips a refresh_failed company, so an outage must not set it.
+    from app.exceptions import QboUnavailable
+
+    _token_endpoint(monkeypatch, answer)
+    with pytest.raises(QboUnavailable) as refused:
+        _request_refresh(world)
+    assert world.row().token_status == status
+    assert ("reconnect" in refused.value.detail) == (status == "refresh_failed")
+    assert logged in caplog.text and "SBX-1" in caplog.text
+
+
+@pytest.mark.parametrize(
     "answer, status",
-    [(_timed_out, 503), (_bad_gateway, 503), (_answers(400, b"bad code"), 400)],
+    [(_timed_out, 503), (_bad_gateway, 503), (_throttled, 503), (_answers(400, b"bad code"), 400)],
 )
 def test_the_callback_blames_the_code_only_when_intuit_refuses_it(
     world, monkeypatch, answer, status

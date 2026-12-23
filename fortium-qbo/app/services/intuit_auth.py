@@ -17,7 +17,7 @@ INTUIT_TIMEOUT_SECONDS = 30
 class AuthClient(_IntuitAuthClient):
     """intuitlib's client with a timeout on every HTTP call.
 
-    A timeout, a network error or a 5xx raises QboUnavailable (503) from any
+    A timeout, a network error, a 429 or a 5xx raises QboUnavailable (503) from any
     call. An AuthClientError then means Intuit refused what it was sent.
 
     intuitlib sets none, and its constructor already makes one call (the
@@ -40,8 +40,9 @@ class AuthClient(_IntuitAuthClient):
         except requests.RequestException as e:
             logger.error("Intuit did not answer %s: %s", url, e)
             raise QboUnavailable("Intuit is not answering. Try again shortly.") from e
-        if response.status_code >= 500:
-            logger.error("Intuit answered %s with %s", url, response.status_code)
+        if response.status_code == 429 or response.status_code >= 500:
+            # AuthClientError's text carries the body and Intuit's intuit_tid.
+            logger.error("Intuit answered %s: %s", url, AuthClientError(response))
             raise QboUnavailable("Intuit is not answering. Try again shortly.")
         return response
 
