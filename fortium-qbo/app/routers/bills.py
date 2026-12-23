@@ -151,8 +151,8 @@ async def update_bill(
     Errors:
     - 409 when QBO reports a SyncToken mismatch (error code 5310)
     - 400 when QBO refuses the update
-    - 503 for a throttle or a lost answer, 500 for other QBO errors: re-read
-      the bill before retrying
+    - 503 for a throttle or an empty answer, 500 for a timeout, an unreadable
+      answer and other QBO errors: re-read the bill before retrying
     """
     logger.info(f"Updating bill {bill_id} for company_id={company_id}")
     try:

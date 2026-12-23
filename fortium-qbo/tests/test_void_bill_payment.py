@@ -195,10 +195,9 @@ def test_the_route_is_behind_the_api_key():
 def test_a_404_from_the_service_reaches_the_caller_as_404():
     """Through `run_qbo_write`, whose HTTPException guard re-raises it.
 
-    An earlier draft of this endpoint hand-rolled its try/except, citing the
-    carve-out that keeps the older void and delete endpoints out of the
-    helper. That reasoning stopped being true at #15: not-found is no longer a
-    ValueError, so the helper's ValueError->400 branch cannot reach it. The
+    An earlier draft of this endpoint hand-rolled its try/except. Since #15
+    not-found is not a ValueError, so the helper's ValueError->400 branch
+    cannot reach it. The
     hand-rolled version's real cost was that it logged nothing on a 500.
     """
 

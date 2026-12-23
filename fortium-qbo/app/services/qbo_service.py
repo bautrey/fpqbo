@@ -2103,8 +2103,9 @@ class QBOService:
 
         The call's own answer proves nothing: QuickBooks answered 200 to a
         journal entry void that changed nothing (#133), and the SDK returns
-        None for a Fault with no errors in it (#130). An answer lost in transit
-        is settled by the same re-read. The write is never resent.
+        None for a Fault with no errors in it (#130). An answer lost in transit,
+        or a 610 because someone else deleted the record first, is settled by
+        the same re-read. A refusal is raised as it came. The write is sent once.
 
         Returns:
             (the SDK's answer or None, the record or None when it is gone).
@@ -2114,9 +2115,12 @@ class QBOService:
         try:
             answer = await asyncio.to_thread(write)
         except Exception as exc:
-            if not _is_transient_qbo_error(exc):
+            if not (
+                _is_transient_qbo_error(exc)
+                or isinstance(exc, (requests_exceptions.RequestException, ObjectNotFoundException))
+            ):
                 raise
-            logger.error("QBO %s %s %s lost its answer, re-reading: %s", label, entity_id, verb, exc)
+            logger.error("QBO %s %s %s got no clear answer, re-reading: %s", label, entity_id, verb, exc)
             answer = None
         try:
             held = await self._to_thread_with_retry(

@@ -267,16 +267,14 @@ def test_a_missing_credit_is_qbo_not_found(monkeypatch):
 
 def test_a_610_from_the_DELETE_is_not_reported_as_not_found(monkeypatch):
     """The fetch succeeded, so the credit existed. A 610 from the delete itself
-    means something else, and calling it 404 would tell a caller that never
-    retries a 404 that a delete which may have fired never did. Same reasoning
-    as void_bill_payment, which is where this mapping came from.
+    is settled by the re-read; here the credit is still there, so 503.
     """
     credit = _FakeCredit(
         raises=ObjectNotFoundException("gone mid-flight", error_code=610, detail="")
     )
     svc = _service(monkeypatch, credit=credit)
 
-    with pytest.raises(ObjectNotFoundException):
+    with pytest.raises(QboUnavailable):
         _run(svc.delete_vendor_credit(1, 96159))
 
 

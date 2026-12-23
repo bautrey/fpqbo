@@ -10,6 +10,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from quickbooks.exceptions import (
@@ -71,6 +72,7 @@ class _Client:
 
 GONE = ObjectNotFoundException("Object Not Found", 610, "")
 UNREADABLE = QuickbooksException("Error reading json response", 10000)
+CUT_OFF = requests.exceptions.ChunkedEncodingError("Connection broken")
 
 
 @pytest.fixture(autouse=True)
@@ -123,7 +125,11 @@ def test_a_delete_quickbooks_acknowledged_but_did_not_make_is_a_503(
     assert "still there after a delete" in caplog.text
 
 
-@pytest.mark.parametrize("answer", [None, UNREADABLE], ids=["empty-fault", "unreadable"])
+@pytest.mark.parametrize(
+    "answer",
+    [None, UNREADABLE, CUT_OFF, GONE],
+    ids=["empty-fault", "unreadable", "cut-off", "someone-else-deleted-it"],
+)
 @pytest.mark.parametrize("module,entity,path", ROUTES)
 def test_a_lost_answer_is_settled_by_the_re_read(monkeypatch, module, entity, path, answer):
     client = _Client(entity, delete=answer, after=GONE)
