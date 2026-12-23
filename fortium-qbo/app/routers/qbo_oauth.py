@@ -454,6 +454,8 @@ async def qbo_callback(
             status_code=302,
         )
 
+    except QboUnavailable as e:  # discovery failed; the code was never sent
+        return _error_response(e.detail, 503)
     except Exception as e:
         logger.error(f"Token exchange error: {e}", exc_info=True)
         return _error_response("Unable to exchange authorization code. Please try again.")

@@ -629,6 +629,15 @@ def test_connect_shows_the_error_page_when_discovery_fails(app, no_discovery, mo
     assert "QuickBooks Connection Error" in response.text
 
 
+def test_the_callback_answers_503_when_discovery_fails(no_discovery):
+    from app.routers import qbo_oauth
+
+    request = SimpleNamespace(session={"qbo_oauth_state": "s", "qbo_oauth_region": "US"})
+    response = asyncio.run(qbo_oauth.qbo_callback(request, code="c", state="s", realmId="1"))
+    assert response.status_code == 503
+    assert b"QuickBooks Connection Error" in response.body
+
+
 def test_a_manual_refresh_without_discovery_leaves_the_company_active(no_discovery):
     from app.routers import qbo_oauth
 
