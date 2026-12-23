@@ -46,18 +46,6 @@
     </div>
     {% endif %}
 
-    <!-- New Key Display (shown once after creation) -->
-    <div id="newKeyAlert" class="alert alert-warning d-none" role="alert">
-        <strong><i class="bi bi-exclamation-triangle me-2"></i>Save this API key now!</strong>
-        <p class="mb-2">It will not be shown again.</p>
-        <div class="input-group">
-            <input type="text" id="newKeyValue" class="form-control font-monospace" readonly>
-            <button class="btn btn-outline-secondary" type="button" onclick="copyApiKey()">
-                <i class="bi bi-clipboard"></i> Copy
-            </button>
-        </div>
-    </div>
-
     <!-- No Companies Warning -->
     {% if not companies %}
     <div class="alert alert-info">
@@ -225,9 +213,41 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                <button type="button" class="btn btn-success" onclick="createApiKey()">
+                <button type="button" class="btn btn-success" id="createKeyButton" onclick="createApiKey()">
                     <i class="bi bi-key me-2"></i>Create Key
                 </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- New key, shown once. Nothing closes it until the box is ticked
+     (fortium-design, "Show a secret once"). -->
+<div class="modal fade" id="newKeyModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false"
+     role="dialog" aria-labelledby="newKeyTitle" aria-describedby="newKeyHelp">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="newKeyTitle">Copy your new API key</h5>
+            </div>
+            <div class="modal-body">
+                <p id="newKeyHelp">
+                    This is the only time the key is shown. Copy it now and keep it somewhere safe.
+                    <strong>It cannot be shown again.</strong>
+                </p>
+                <code id="newKeyValue" class="d-block bg-light border rounded p-3 mb-3 text-break user-select-all"
+                      tabindex="0" aria-label="API key"></code>
+                <button type="button" class="btn btn-outline-secondary" id="copyKeyButton" onclick="copyApiKey()">Copy key</button>
+                <p id="copyKeyNote" class="mt-2 mb-0" role="status"></p>
+                <div class="form-check mt-3">
+                    <input class="form-check-input" type="checkbox" id="keyCopied">
+                    <label class="form-check-label" for="keyCopied">
+                        I have copied this key and stored it somewhere safe.
+                    </label>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-primary" id="newKeyDone" onclick="finishNewKey()" disabled>Done</button>
             </div>
         </div>
     </div>
@@ -245,6 +265,10 @@ async function createApiKey() {
         return;
     }
 
+    // A second click would make a second key and replace the first on screen.
+    const createButton = document.getElementById('createKeyButton');
+    createButton.disabled = true;
+
     try {
         const response = await fetch('/admin/api-keys/', {
             method: 'POST',
@@ -259,25 +283,55 @@ async function createApiKey() {
         const result = await response.json();
 
         if (response.ok) {
-            // Close modal
-            bootstrap.Modal.getInstance(document.getElementById('createKeyModal')).hide();
-
-            // Show the new key
-            document.getElementById('newKeyValue').value = result.api_key;
-            document.getElementById('newKeyAlert').classList.remove('d-none');
-
-            // Scroll to top
-            window.scrollTo(0, 0);
-
-            // Reload after a delay to show the new key in the table
-            setTimeout(() => location.reload(), 10000);
+            showNewKey(result.api_key);
         } else {
             alert('Error: ' + (result.detail || 'Failed to create API key'));
         }
     } catch (error) {
         alert('Error: ' + error.message);
+    } finally {
+        createButton.disabled = false;
     }
 }
+
+function showNewKey(apiKey) {
+    document.getElementById('newKeyValue').textContent = apiKey;
+    window.addEventListener('beforeunload', warnKeyNotCopied);
+
+    const newKeyModal = document.getElementById('newKeyModal');
+    newKeyModal.addEventListener(
+        'shown.bs.modal', () => document.getElementById('copyKeyButton').focus(), {once: true});
+    const show = () => bootstrap.Modal.getOrCreateInstance(newKeyModal).show();
+
+    // The create dialog may already be gone: Cancel works while the request runs.
+    const createModal = document.getElementById('createKeyModal');
+    if (createModal.classList.contains('show')) {
+        createModal.addEventListener('hidden.bs.modal', show, {once: true});
+        bootstrap.Modal.getInstance(createModal).hide();
+    } else {
+        show();
+    }
+}
+
+function keyIsCopied() {
+    return document.getElementById('keyCopied').checked;
+}
+
+function warnKeyNotCopied(event) {
+    if (!keyIsCopied()) event.preventDefault();
+}
+
+function finishNewKey() {
+    window.location.href = '/admin/api-keys?message=created';
+}
+
+document.getElementById('keyCopied').addEventListener('change', () => {
+    document.getElementById('newKeyDone').disabled = !keyIsCopied();
+});
+
+document.getElementById('newKeyModal').addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && keyIsCopied()) finishNewKey();
+});
 
 async function revokeKey(keyId, keyName) {
     if (!confirm(`Revoke API key "${keyName}"? It will no longer work.`)) return;
@@ -311,11 +365,21 @@ async function reactivateKey(keyId, keyName) {
     }
 }
 
-function copyApiKey() {
-    const input = document.getElementById('newKeyValue');
-    input.select();
-    document.execCommand('copy');
-    alert('API key copied to clipboard!');
+async function copyApiKey() {
+    const value = document.getElementById('newKeyValue');
+    const button = document.getElementById('copyKeyButton');
+    const note = document.getElementById('copyKeyNote');
+    try {
+        await navigator.clipboard.writeText(value.textContent);
+        button.textContent = 'Copied';
+        note.className = 'mt-2 mb-0 text-success';
+        note.textContent = 'Key copied to the clipboard.';
+        setTimeout(() => { button.textContent = 'Copy key'; }, 4000);
+    } catch (error) {
+        window.getSelection().selectAllChildren(value);
+        note.className = 'mt-2 mb-0 text-danger';
+        note.textContent = 'The key could not be copied. It is selected: copy it yourself.';
+    }
 }
 </script>
 {% endblock %}
