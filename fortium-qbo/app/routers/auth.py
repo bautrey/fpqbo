@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
+from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.database import SessionLocal
@@ -93,26 +94,12 @@ async def callback(request: Request):
             )
 
         # Check allowlist (admin_users table)
-        db = SessionLocal()
-        try:
-            admin_user = db.execute(
-                select(AdminUser).where(AdminUser.email == email)
-            ).scalar_one_or_none()
-
-            if not admin_user:
-                logger.warning(f"Allowlist validation failed for {email}: user not in admin_users table")
-                return _error_response(
-                    "User not authorized. Please contact your administrator for access.",
-                    403
-                )
-
-            # Update last_login_at
-            admin_user.last_login_at = utcnow()
-            db.commit()
-            logger.info(f"Updated last_login_at for {email}")
-
-        finally:
-            db.close()
+        if not await run_in_threadpool(_record_login, email):
+            logger.warning(f"Allowlist validation failed for {email}: user not in admin_users table")
+            return _error_response(
+                "User not authorized. Please contact your administrator for access.",
+                403
+            )
 
         # Create session cookie
         session_token = create_session(email)
@@ -157,6 +144,23 @@ async def logout():
     )
     logger.info("User logged out")
     return response
+
+
+def _record_login(email: str) -> bool:
+    """Stamp last_login_at; False when the email is not an admin. Blocks on the database."""
+    db = SessionLocal()
+    try:
+        admin_user = db.execute(
+            select(AdminUser).where(AdminUser.email == email)
+        ).scalar_one_or_none()
+        if not admin_user:
+            return False
+        admin_user.last_login_at = utcnow()
+        db.commit()
+        logger.info(f"Updated last_login_at for {email}")
+        return True
+    finally:
+        db.close()
 
 
 def _error_response(message: str, status_code: int):

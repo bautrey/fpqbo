@@ -173,6 +173,10 @@ def require_admin(  # sync for the same reason as verify_api_key
             detail="User not authorized.",
         )
 
+    # Hand the connection back: the sync handlers behind this wait for a
+    # worker thread, and holding one through that wait can starve the workers
+    # that need it. The session keeps loaded rows (expire_on_commit=False).
+    db.commit()
     return admin_user
 
 
