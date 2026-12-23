@@ -8,16 +8,14 @@ the holder could then never finish and release it.
 """
 
 import inspect
-import os
 
 from app.database import get_db
 from app.dependencies.api_auth import verify_api_key
 
 
-def test_api_key_routes_have_no_sync_dependency_after_auth(monkeypatch):
+def test_api_key_routes_have_no_sync_dependency_after_auth():
     from fastapi.routing import iter_route_contexts
 
-    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from app.main import app
 
     def calls(dependant):

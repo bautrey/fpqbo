@@ -13,7 +13,6 @@ lookup blocks one worker thread and every other request keeps moving.
 
 import asyncio
 import inspect
-import os
 import time
 
 import httpx
@@ -76,11 +75,7 @@ async def _health_latency_while_auth_waits(app, path: str, headers: dict) -> flo
 
 
 @pytest.fixture
-def stalling_app(monkeypatch):
-    # app.main mounts StaticFiles(directory="static") relative to the CWD; chdir
-    # to the package dir so the import works wherever pytest runs from (the
-    # same move as _load_app in test_api_key_company_scoping.py).
-    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+def stalling_app():
     from app.main import app
 
     app.dependency_overrides[get_db] = _stalling_db
@@ -162,14 +157,13 @@ def test_verify_api_key_leaves_the_request_holding_a_connection():
     assert calls.index("connection") > calls.index("commit"), calls
 
 
-def test_every_api_key_route_is_async(monkeypatch):
+def test_every_api_key_route_is_async():
     # verify_api_key leaves a pool connection checked out. A sync route body
     # would then need a second worker thread while holding it, and a burst of
     # auth calls waiting on the pool can occupy every worker: the holders
     # could never finish. Async route bodies reuse the connection on the loop.
     from fastapi.routing import iter_route_contexts
 
-    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from app.main import app
 
     def uses_key(dependant):

@@ -213,24 +213,8 @@ def _uses_verify_api_key(dependant) -> bool:
     return any(_uses_verify_api_key(d) for d in getattr(dependant, "dependencies", []))
 
 
-def _load_app(monkeypatch):
-    """Import the full app, resolving app.main's CWD-relative StaticFiles mount.
-
-    ``app.main`` mounts ``StaticFiles(directory="static")`` relative to the CWD
-    (fine under the Docker WORKDIR /app, but not pytest's CWD). chdir to the
-    package dir so the import works wherever pytest runs from.
-    """
-    import os
-
-    pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    monkeypatch.chdir(pkg_dir)
+def test_every_api_key_data_route_is_company_scoped():
     from app.main import app
-
-    return app
-
-
-def test_every_api_key_data_route_is_company_scoped(monkeypatch):
-    app = _load_app(monkeypatch)
 
     data_routes = [
         r
@@ -247,14 +231,14 @@ def test_every_api_key_data_route_is_company_scoped(monkeypatch):
         )
 
 
-def test_no_api_key_route_selects_company_outside_query(monkeypatch):
+def test_no_api_key_route_selects_company_outside_query():
     """company_id must come from the query, where the scoping check reads it.
 
     A company_id supplied as a PATH or BODY param would leave the dependency's
     query-bound company_id as None (check skipped) while the endpoint still
     resolves the foreign company — a bypass. Guard against both locations.
     """
-    app = _load_app(monkeypatch)
+    from app.main import app
 
     checked = 0
     for r in iter_route_contexts(app.routes):
