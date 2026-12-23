@@ -68,7 +68,7 @@ from app.models.qbo_company import QboCompany
 from fastapi import HTTPException
 
 from app.exceptions import QboBadPayload, QboCompanyDisconnected, QboNotFound, QboUnavailable
-from app.services.intuit_auth import AuthClient, refresh_lock
+from app.services.intuit_auth import AuthClient, is_dead_grant, refresh_lock
 from app.utils.paging import QBO_MAX_PAGE_SIZE, PagedResult
 from app.utils.qbo_query import (
     all_of,
@@ -305,22 +305,19 @@ def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
 # deliberately taken it out of service. Only `disconnected`, which the admin
 # Disconnect button writes.
 #
-# `expired` and `refresh_failed` are deliberately NOT here, and the reason is
-# worth keeping because the obvious change is wrong. Both are written by a bare
-# `except Exception` around a refresh — qbo_oauth.py's manual-refresh handler
-# and _refresh_token respectively. An Intuit outage skips it (QboUnavailable),
-# but a failed save still sets them. Nothing scheduled clears either one: the
-# scheduler only refreshes `active`, and refresh_all_now only `active` and
-# `refresh_failed`. Gating here on `expired` would therefore turn one bad
-# moment into a permanent 409 for that company, destroying the self-heal: a
-# request reaches _get_client, finds the token stale, refreshes it, and sets
-# `active` again.
-#
-# Leaving them out costs nothing in signal. A company whose token really is
-# dead still attempts the refresh, that refresh still fails, and the raise site
-# answers QboUnavailable (503) with the reason. The status arrives from
-# where the evidence is, rather than from a flag that may be stale.
+# `expired` and `refresh_failed` are deliberately NOT here. They mean Intuit
+# refused the token the last time it was tried. Each request, and the scheduler
+# every cycle, tries again and sets `active` if it works, so a wrong refusal
+# heals itself. A dead token is refused again and the caller gets the same 409,
+# from fresh evidence rather than a flag that may be stale.
 RECONNECT_REQUIRED_STATUSES = frozenset({"disconnected"})
+
+
+def _token_refused(code: str) -> QboCompanyDisconnected:
+    return QboCompanyDisconnected(
+        f"QBO company {code} needs reconnecting: Intuit no longer accepts its "
+        "authorization. Please reconnect via /admin/companies."
+    )
 
 
 ACTIVE_ANY_CLAUSE = "Active IN (true, false)"
@@ -809,8 +806,8 @@ class QBOService:
             env_label = "sandbox" if company.is_sandbox else company.region
             # Logged as well as raised: a missing environment variable is not a
             # caller mistake, and a sync job that swallows the 503 would leave no
-            # server-side trace. The sibling refresh-failure site already logs.
-            logger.error("QBO credentials not configured for: %s", env_label)
+            # server-side trace. A warning, because every request repeats it.
+            logger.warning("QBO credentials not configured for: %s", env_label)
             raise QboUnavailable(f"QBO credentials not configured for: {env_label}")
 
         client_id, client_secret = credentials
@@ -851,30 +848,31 @@ class QBOService:
             logger.error("Intuit did not answer the refresh for %s", code)
             raise
         except Exception as e:
-            # Log the error with details
-            logger.error(f"Token refresh failed for company {code}: {e}")
-
-            # Try to mark the company as needing reconnection
-            try:
-                # Roll back only after a failed save: a failed flush leaves
-                # the session needing it even with nothing dirty. When Intuit
-                # itself failed nothing was written, and a rollback would hand
-                # the connection back, so the write below would wait on the
-                # pool while holding the company's refresh lock.
+            if not is_dead_grant(e):
+                # A failed save, an unreadable answer or another refusal. The
+                # status stays, so the scheduler tries again. If a rotated
+                # token was lost, Intuit answers invalid_grant then.
+                logger.error("Token refresh failed for company %s: %s", code, e)
                 if saving:
                     self.db.rollback()
+                raise QboUnavailable(f"Token refresh failed for {code}. Try again shortly.") from e
+
+            # Alerts match on this text. The scheduler repeats it every cycle
+            # until someone reconnects, so an alert stays on while it is true.
+            logger.log(
+                logging.ERROR if company.token_status == "active" else logging.WARNING,
+                "QuickBooks connection needs reconnecting: company=%s: %s", code, e,
+            )
+            # No rollback before this: nothing was written, and it would hand
+            # the connection back, so the write would wait on the pool while
+            # holding the company's refresh lock.
+            try:
                 company.token_status = "refresh_failed"
                 self.db.commit()
             except Exception as db_error:
                 logger.error(f"Failed to update token_status: {db_error}")
                 self.db.rollback()
-
-            # Still a 503: this also catches a failed save, which reconnecting
-            # does not fix. Answering 409 for a dead grant alone is #23.
-            raise QboUnavailable(
-                f"Token refresh failed for {code}. "
-                f"Please reconnect at /admin/companies. Error: {e}"
-            )
+            raise _token_refused(code) from e
 
     def refresh_if(
         self, company: QboCompany, due: Callable[[QboCompany], bool]
@@ -887,8 +885,10 @@ class QBOService:
         just finished.
 
         Raises:
-            QboUnavailable: the refresh failed, or the one this call waited for
-                failed or did not finish in time.
+            QboCompanyDisconnected: Intuit refused the token, to this call or
+                to the one it waited for.
+            QboUnavailable: the refresh failed for any other reason, or the one
+                this call waited for did or was still running.
         """
         self.db.connection()
         lock = refresh_lock(company.id)
@@ -903,13 +903,15 @@ class QBOService:
             if not due(company):
                 return False
             if lock.failures != failures:
+                if lock.refused:
+                    raise _token_refused(company.code)
                 raise QboUnavailable(
                     f"A token refresh for {company.code} just failed. Try again shortly."
                 )
             try:
                 self._refresh_token(company)
-            except Exception:
-                lock.failures += 1
+            except Exception as e:
+                lock.failed(refused=isinstance(e, QboCompanyDisconnected))
                 raise
             return True
         finally:
@@ -949,8 +951,8 @@ class QBOService:
                 env_label = "sandbox" if company.is_sandbox else company.region
                 # Logged as well as raised: a missing environment variable is not a
                 # caller mistake, and a sync job that swallows the 503 would leave no
-                # server-side trace. The sibling refresh-failure site already logs.
-                logger.error("QBO credentials not configured for: %s", env_label)
+                # server-side trace. A warning, because every request repeats it.
+                logger.warning("QBO credentials not configured for: %s", env_label)
                 raise QboUnavailable(f"QBO credentials not configured for: {env_label}")
 
             client_id, client_secret = credentials

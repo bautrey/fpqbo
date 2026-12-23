@@ -83,8 +83,9 @@ class QboCompanyDisconnected(HTTPException):
 
     409 rather than 404 because the record is present and the caller's request
     is well formed; what is wrong is the state of the connection, and a human
-    can fix it by reconnecting. Answering 404 here tells a monitor the company
-    was deleted.
+    can fix it by reconnecting. Raised for a company an admin disconnected and
+    for one whose refresh token Intuit no longer accepts. Answering 404 here
+    tells a monitor the company was deleted.
     """
 
     def __init__(self, detail: str) -> None:
@@ -99,11 +100,9 @@ class QboUnavailable(HTTPException):
     request they could have made instead — the honest reading is "unavailable,
     try later or escalate", not "no such thing".
 
-    A failed refresh sits here rather than under ``QboCompanyDisconnected``
-    because the failure is caught with a bare ``except Exception``: a network
-    timeout and a genuinely dead grant arrive identically, and answering 409
-    would page someone to re-authorise a company that is fine. Splitting them
-    needs the transient classifier at the raise site.
+    A refresh Intuit refused with ``invalid_grant`` is not here: only a
+    reconnect fixes that, so it is ``QboCompanyDisconnected``. An outage, a
+    failed save or any other refusal is, because reconnecting would not help.
     """
 
     def __init__(self, detail: str) -> None:

@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 # Refresh tokens that expire within this time
 REFRESH_THRESHOLD = timedelta(minutes=20)
 
+# Every connection nobody has deliberately disconnected. A refused token is tried
+# again each cycle, which heals a wrong refusal and repeats the log line that
+# alerts match on (`_refresh_token`) while a reconnect is still needed.
+REFRESHABLE_STATUSES = ("active", "refresh_failed", "expired")
 
 # How often to check for tokens needing refresh
 CHECK_INTERVAL_SECONDS = 45 * 60  # 45 minutes
@@ -107,16 +111,19 @@ class TokenRefreshScheduler:
             # is the connected companies, which is a handful.
             threshold = utcnow() + REFRESH_THRESHOLD
             candidates = db.query(QboCompany).filter(
-                QboCompany.token_status == "active",
+                QboCompany.token_status.in_(REFRESHABLE_STATUSES),
                 QboCompany.refresh_token.isnot(None),
             ).all()
-            # NULL expiry stays excluded, matching what the SQL `<=` did.
-            companies = [
-                c
-                for c in candidates
-                if c.token_expires_at is not None
-                and as_utc(c.token_expires_at) <= threshold
-            ]
+
+            def due(c: QboCompany) -> bool:
+                if c.token_status not in REFRESHABLE_STATUSES or c.refresh_token is None:
+                    return False
+                if c.token_status != "active":
+                    return True  # refused: every cycle, however fresh its access token
+                # NULL expiry stays excluded, matching what the SQL `<=` did.
+                return c.token_expires_at is not None and as_utc(c.token_expires_at) <= threshold
+
+            companies = [c for c in candidates if due(c)]
 
             if not companies:
                 logger.debug("No tokens need refresh")
@@ -131,13 +138,7 @@ class TokenRefreshScheduler:
                     # While this job waited, a request may have refreshed the
                     # company or an admin disconnected it: decide on the row
                     # as it is now.
-                    if qbo_service.refresh_if(
-                        company,
-                        lambda c: c.token_status == "active"
-                        and c.refresh_token is not None
-                        and c.token_expires_at is not None
-                        and as_utc(c.token_expires_at) <= threshold,
-                    ):
+                    if qbo_service.refresh_if(company, due):
                         logger.info(f"Proactively refreshed token for {company.code}")
                 except Exception as e:
                     logger.error(f"Failed to refresh token for {company.code}: {e}")
@@ -146,7 +147,7 @@ class TokenRefreshScheduler:
             db.close()
 
     async def refresh_all_now(self) -> dict:
-        """Manually refresh all active tokens immediately.
+        """Manually refresh every connected company's token immediately.
 
         Returns:
             Dict with refresh results
@@ -159,7 +160,7 @@ class TokenRefreshScheduler:
 
         try:
             companies = db.query(QboCompany).filter(
-                QboCompany.token_status.in_(["active", "refresh_failed"]),
+                QboCompany.token_status.in_(REFRESHABLE_STATUSES),
                 QboCompany.refresh_token.isnot(None),
             ).all()
 
@@ -168,7 +169,7 @@ class TokenRefreshScheduler:
                 try:
                     if qbo_service.refresh_if(
                         company,
-                        lambda c: c.token_status in ("active", "refresh_failed")
+                        lambda c: c.token_status in REFRESHABLE_STATUSES
                         and c.refresh_token is not None,
                     ):
                         results["refreshed"].append(company.code)

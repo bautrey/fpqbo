@@ -408,9 +408,9 @@ def test_admin_api_key_handlers_run_in_the_threadpool():
     assert not [h.__name__ for h in handlers if inspect.iscoroutinefunction(h)]
 
 
-def test_a_failed_token_save_rolls_back_before_recording_the_failure(monkeypatch):
+def test_a_failed_token_save_rolls_back(monkeypatch):
     # A failed flush leaves the session needing a rollback with nothing dirty;
-    # without it the refresh_failed commit raises PendingRollbackError.
+    # without it the caller's next use of it raises PendingRollbackError.
     from types import SimpleNamespace
 
     from app.services import qbo_service as mod
@@ -451,13 +451,15 @@ def test_a_failed_token_save_rolls_back_before_recording_the_failure(monkeypatch
     )
     with pytest.raises(mod.QboUnavailable):
         svc._refresh_token(company)
-    assert calls == ["commit", "rollback", "commit"], calls
+    assert calls == ["commit", "rollback"], calls
 
 
-def test_a_failed_intuit_refresh_does_not_roll_back_a_clean_session(monkeypatch):
+def test_a_refused_token_does_not_roll_back_a_clean_session(monkeypatch):
     # The rollback hands the connection back to the pool; the refresh_failed
     # write after it would then wait on the pool from the event loop.
     from types import SimpleNamespace
+
+    from intuitlib.exceptions import AuthClientError
 
     from app.services import qbo_service as mod
 
@@ -466,7 +468,9 @@ def test_a_failed_intuit_refresh_does_not_roll_back_a_clean_session(monkeypatch)
             pass
 
         def refresh(self):
-            raise RuntimeError("intuit 503")
+            raise AuthClientError(
+                SimpleNamespace(status_code=400, content=b'{"error":"invalid_grant"}', headers={})
+            )
 
     calls = []
     monkeypatch.setattr(mod, "AuthClient", _Auth)
@@ -488,7 +492,7 @@ def test_a_failed_intuit_refresh_does_not_roll_back_a_clean_session(monkeypatch)
         code="SBX-1", region="US", is_sandbox=False,
         access_token="a", refresh_token="r", token_status="active",
     )
-    with pytest.raises(mod.QboUnavailable) as caught:
+    with pytest.raises(mod.QboCompanyDisconnected) as caught:
         svc._refresh_token(company)
     assert calls == ["commit"], calls
     assert company.token_status == "refresh_failed"
