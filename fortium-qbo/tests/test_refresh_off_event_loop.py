@@ -10,7 +10,6 @@ the second half of this file covers the per-company lock that prevents it.
 """
 
 import asyncio
-import os
 import threading
 import time
 from datetime import timedelta
@@ -30,9 +29,7 @@ STALL = 1.0
 
 
 @pytest.fixture
-def app(monkeypatch):
-    # app.main mounts "static" relative to the cwd (#90).
-    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+def app():
     from app.main import app as real_app
 
     yield real_app
