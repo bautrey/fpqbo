@@ -206,23 +206,6 @@ def _changed_since_clause(changed_since: datetime | None) -> str | None:
     return timestamp_bound("MetaData.LastUpdatedTime", ">=", changed_since)
 
 
-def _require_void_ack(ack: Any, label: str, entity_id: Any) -> None:
-    """Refuse a void whose answer the SDK lost.
-
-    python-quickbooks 0.9.12's void() returns whatever make_request returns,
-    and make_request returns None when QuickBooks sent a Fault with an empty
-    Error list: nothing raised, and whether the void applied is unknown. The
-    re-read after it can show the still-live record, which would be reported
-    as a fresh void. Never retried: a void is not idempotent.
-    """
-    if not ack:
-        raise QboUnavailable(
-            f"QuickBooks answered the {label} {entity_id} void with a fault it "
-            "did not describe, so whether it is voided is unknown. Re-read it "
-            "before retrying."
-        )
-
-
 def _flatten_cdc(result: Any) -> list[dict[str, Any]]:
     """Turn QuickBooks' CDC answer into `{entity, id, deleted, record}` rows.
 
@@ -2104,50 +2087,104 @@ class QBOService:
     async def delete_bill(
         self, company_id: int, bill_id: int
     ) -> dict[str, Any]:
-        """Delete a bill in QBO.
-
-        Args:
-            company_id: QBO company ID
-            bill_id: QBO Bill ID to delete
-
-        Returns:
-            Deleted Bill as dict
-        """
-        company = self._get_company(company_id)
-        client = await self._client(company)
-
-        def _delete():
-            bill = Bill.get(bill_id, qb=client)
-            if not bill:
-                raise QboNotFound(f"Bill {bill_id} not found")
-            return bill.delete(qb=client)
-
-        result = await asyncio.to_thread(_delete)
-        return result.to_dict() if hasattr(result, 'to_dict') else {"Id": str(bill_id), "status": "Deleted"}
+        """Delete a bill in QBO. See `_delete_confirmed`."""
+        await self._delete_confirmed(Bill, company_id, bill_id, label="Bill")
+        return {"Id": str(bill_id), "status": "Deleted"}
 
     async def delete_invoice(
         self, company_id: int, invoice_id: int
     ) -> dict[str, Any]:
-        """Delete an invoice in QBO.
+        """Delete an invoice in QBO. See `_delete_confirmed`."""
+        await self._delete_confirmed(Invoice, company_id, invoice_id, label="Invoice")
+        return {"Id": str(invoice_id), "status": "Deleted"}
 
-        Args:
-            company_id: QBO company ID
-            invoice_id: QBO Invoice ID to delete
+    async def _write_then_read(self, write, entity, entity_id: int, *, client, label: str, verb: str):
+        """Send one delete or void, then read what QuickBooks holds.
+
+        The call's own answer proves nothing: QuickBooks answered 200 to a
+        journal entry void that changed nothing (#133), and the SDK returns
+        None for a Fault with no errors in it (#130). An answer lost in transit,
+        or a 610 because someone else deleted the record first, is settled by
+        the same re-read. A refusal is raised as it came. The write is sent once.
 
         Returns:
-            Deleted Invoice as dict
+            (the SDK's answer or None, the record or None when it is gone).
+        Raises:
+            QboUnavailable: the record could not be read afterwards.
+        """
+        try:
+            answer = await asyncio.to_thread(write)
+        except Exception as exc:
+            if not (
+                _is_transient_qbo_error(exc)
+                or isinstance(exc, (requests_exceptions.RequestException, ObjectNotFoundException))
+            ):
+                raise
+            logger.error("QBO %s %s %s got no clear answer, re-reading: %s", label, entity_id, verb, exc)
+            answer = None
+        try:
+            held = await self._to_thread_with_retry(
+                lambda: entity.get(entity_id, qb=client), op=f"{verb}_{label}_reread"
+            )
+        except ObjectNotFoundException:
+            held = None
+        except Exception as exc:
+            logger.error("QBO %s %s %s: re-read failed, outcome unknown: %s", label, entity_id, verb, exc)
+            raise QboUnavailable(
+                f"The {verb} of {label} {entity_id} was sent, but QuickBooks could not be read "
+                "afterwards, so its outcome is unknown. Re-read it before retrying."
+            ) from exc
+        return answer, held
+
+    async def _delete_confirmed(self, entity, company_id: int, entity_id: int, *, label: str) -> Any:
+        """Delete one record and return only once QuickBooks no longer has it.
+
+        Returns:
+            The SDK's answer, or None when it was lost.
+        Raises:
+            QboNotFound: no such record; nothing was sent.
+            QboUnavailable: the record is still there, or could not be re-read.
         """
         company = self._get_company(company_id)
         client = await self._client(company)
+        # Not `_fetch_by_id`: that maps every validation fault to 404, and here a
+        # 404 tells the caller the record is already gone. Only 610 means that.
+        try:
+            existing = await self._to_thread_with_retry(
+                lambda: entity.get(entity_id, qb=client), op=f"delete_{label}_fetch"
+            )
+        except ObjectNotFoundException as exc:
+            raise QboNotFound(f"{label} {entity_id} not found: {exc}") from exc
 
-        def _delete():
-            invoice = Invoice.get(invoice_id, qb=client)
-            if not invoice:
-                raise QboNotFound(f"Invoice {invoice_id} not found")
-            return invoice.delete(qb=client)
+        answer, held = await self._write_then_read(
+            lambda: existing.delete(qb=client), entity, entity_id,
+            client=client, label=label, verb="delete",
+        )
+        if held is not None:
+            logger.error("QBO %s %s is still there after a delete", label, entity_id)
+            raise QboUnavailable(
+                f"{label} {entity_id} is still in QuickBooks after the delete. "
+                "Re-read it before retrying."
+            )
+        return answer
 
-        result = await asyncio.to_thread(_delete)
-        return result.to_dict() if hasattr(result, 'to_dict') else {"Id": str(invoice_id), "status": "Deleted"}
+    async def _void_confirmed(self, existing, entity_id: int, *, client, label: str, is_voided):
+        """Void a record and return it as QuickBooks now holds it, voided.
+
+        Raises:
+            QboUnavailable: the record does not read as voided, or could not be read.
+        """
+        _, held = await self._write_then_read(
+            lambda: existing.void(qb=client), type(existing), entity_id,
+            client=client, label=label, verb="void",
+        )
+        if held is None or not is_voided(held):
+            logger.error("QBO %s %s does not read as voided after a void", label, entity_id)
+            raise QboUnavailable(
+                f"{label} {entity_id} does not read as voided in QuickBooks after the void. "
+                "Re-read it before retrying."
+            )
+        return held
 
     async def create_invoice(
         self, company_id: int, invoice_data: dict[str, Any],
@@ -2252,14 +2289,9 @@ class QBOService:
             result["already_voided"] = True
             return result
 
-        def _void():
-            _require_void_ack(existing.void(qb=client), "invoice", invoice_id)
-            # Re-read: QBO answers the void with a sparse object.
-            return Invoice.get(invoice_id, qb=client)
-
-        # asyncio.to_thread, not _to_thread_with_retry: a retried void after
-        # QBO applied it fails as a re-void and reports 500 on correct books.
-        voided = await asyncio.to_thread(_void)
+        voided = await self._void_confirmed(
+            existing, invoice_id, client=client, label="Invoice", is_voided=self._is_voided_invoice
+        )
         result = voided.to_dict()
         result["already_voided"] = False
         return result
@@ -2303,11 +2335,15 @@ class QBOService:
 
         logger.info(f"Updating Bill {bill_id} for company {company.code}")
         result = await asyncio.to_thread(_update)
+        if not result:
+            logger.error("QBO Bill %s update got no answer; outcome unknown", bill_id)
+            raise QboUnavailable(
+                f"QuickBooks sent no usable answer to the update of Bill {bill_id}, "
+                "so whether it was updated is unknown. Re-read it before retrying."
+            )
         if hasattr(result, "to_dict"):
             return result.to_dict()
-        if isinstance(result, dict):
-            return result
-        return {"Id": str(bill_id), "status": "Updated"}
+        return result
 
     async def create_bill(
         self, company_id: int, bill_data: dict[str, Any]
@@ -2519,14 +2555,9 @@ class QBOService:
             result["already_voided"] = True
             return result
 
-        def _void():
-            _require_void_ack(existing.void(qb=client), "payment", entity_id)
-            # Re-read: QBO answers the void with a sparse object.
-            return Payment.get(entity_id, qb=client)
-
-        # asyncio.to_thread, not _to_thread_with_retry: a retried void after
-        # QBO applied it fails as a re-void and reports 500 on correct books.
-        voided = await asyncio.to_thread(_void)
+        voided = await self._void_confirmed(
+            existing, entity_id, client=client, label="Payment", is_voided=self._is_voided
+        )
         result = voided.to_dict()
         result["already_voided"] = False
         return result
@@ -2737,7 +2768,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Void a BillPayment in QBO.
 
-        No hand-rolled request needed, unlike `void_journal_entry`: BillPayment
+        No hand-rolled request needed: BillPayment
         carries the SDK's `VoidMixin`, which maps it to
         `operation=update&include=void`, so `bp.void(qb=client)` is the whole
         operation.
@@ -2787,20 +2818,9 @@ class QBOService:
             result["already_voided"] = True
             return result
 
-        def _void():
-            _require_void_ack(existing.void(qb=client), "bill payment", entity_id)
-            # Re-read rather than trusting the void's response: QBO answers a
-            # sparse update with a sparse object, so the caller would get a
-            # near-empty payment back instead of the zeroed one.
-            return BillPayment.get(entity_id, qb=client)
-
-        # asyncio.to_thread, NOT _to_thread_with_retry. That helper says
-        # "READ paths only — never wrap a non-idempotent mutation (double-post
-        # risk)" and it means it: a transient fault raised after QBO has
-        # applied the void re-runs the closure and voids a second time, and
-        # the re-void fails non-transiently, so the caller is told 500 for
-        # books that were corrected. Every other mutation here uses to_thread.
-        voided = await asyncio.to_thread(_void)
+        voided = await self._void_confirmed(
+            existing, entity_id, client=client, label="BillPayment", is_voided=self._is_voided
+        )
         result = voided.to_dict()
         # Present on both paths rather than only the short-circuit, so a
         # caller reads one shape and never has to tell absent from false.
@@ -3068,52 +3088,17 @@ class QBOService:
         je = _build()
         return await _save_new(lambda: je.save(qb=client), "journal entry")
 
-    async def void_journal_entry(
+    async def delete_journal_entry(
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
-        """Void a JournalEntry in QBO.
+        """Delete a JournalEntry in QBO.
 
-        QBO has no first-class void endpoint for JournalEntry; the SDK's
-        VoidMixin is not applied to this object. We fetch the JE for its
-        SyncToken, then issue a sparse update with operation=update&include=void
-        against the journalentry endpoint.
-
-        Args:
-            company_id: QBO company ID
-            entity_id: QBO JournalEntry ID to void
-
-        Returns:
-            Voided JournalEntry as dict
+        There is no void to offer instead: the SDK has none for this entity,
+        and the sparse update with include=void that this service
+        used to send answered 200 and left the entry posted (#133).
         """
-        import json as _json
-
-        company = self._get_company(company_id)
-        client = await self._client(company)
-
-        def _void():
-            je = JournalEntry.get(entity_id, qb=client)
-            if not je:
-                raise QboNotFound(f"JournalEntry {entity_id} not found")
-
-            url = "{0}/company/{1}/journalentry".format(client.api_url, client.company_id)
-            payload = {
-                "Id": str(je.Id),
-                "SyncToken": je.SyncToken,
-                "sparse": True,
-            }
-            params = {"operation": "update", "include": "void"}
-            response = client.post(url, _json.dumps(payload), params=params)
-            _require_void_ack(response, "journal entry", entity_id)
-            if isinstance(response, dict) and "JournalEntry" in response:
-                return JournalEntry.from_json(response["JournalEntry"])
-            return response
-
-        result = await asyncio.to_thread(_void)
-        if hasattr(result, "to_dict"):
-            return result.to_dict()
-        if isinstance(result, dict):
-            return result
-        return {"Id": str(entity_id), "status": "Voided"}
+        await self._delete_confirmed(JournalEntry, company_id, entity_id, label="JournalEntry")
+        return {"Id": str(entity_id), "status": "Deleted"}
 
     # -------------------------------------------------------------------------
     # Purchase
@@ -3405,77 +3390,13 @@ class QBOService:
             the entity would discard `time` and any sibling key QBO adds later,
             and a caller reconciling a correction against QuickBooks wants what
             QuickBooks said rather than the part we guessed was interesting.
-        Raises:
-            QboUnavailable: QuickBooks answered with a Fault the SDK discarded,
-                so the delete's outcome is genuinely unknown. Never reported as
-                success — see the comment at the raise.
-
-        Raises:
-            QboNotFound: no credit with that id in this company.
+        Raises: see `_delete_confirmed`.
         """
-        company = self._get_company(company_id)
-        client = await self._client(company)
-
-        def _fetch():
-            return VendorCredit.get(entity_id, qb=client)
-
-        # The FETCH retries — it is a read, and a retry cannot delete anything.
-        # Only the delete below is barred from the retry helper. Leaving the
-        # read unretried made a transient fault on the lookup surface as a
-        # failed delete, which is a robustness loss against every other read in
-        # this service for no safety gain.
-        #
-        # Only the fetch is inside the not-found mapping, matching
-        # void_bill_payment: a 610 from the delete itself is a different event
-        # and answering 404 there would report "no such credit" for a call that
-        # reached QuickBooks with the credit in hand.
-        #
-        # ReadMixin.get() returns from_json(...) or raises; it never returns a
-        # falsy object. delete_bill's `if not bill:` guard is dead code for
-        # exactly that reason and is deliberately not copied here.
-        try:
-            existing = await self._to_thread_with_retry(
-                _fetch, op="delete_vendor_credit_fetch"
-            )
-        except ObjectNotFoundException as exc:
-            raise QboNotFound(f"VendorCredit {entity_id} not found") from exc
-
-        def _delete():
-            return existing.delete(qb=client)
-
-        # asyncio.to_thread, NOT _to_thread_with_retry: a delete is not
-        # idempotent and that helper is documented READ-paths-only. DeleteMixin
-        # sends Id + SyncToken, so a retry after a first attempt that succeeded
-        # but whose response was lost comes back as a QBO refusal — which reads
-        # to the caller as "the delete failed" when it did not.
-        deleted = await asyncio.to_thread(_delete)
-
-        if isinstance(deleted, dict):
-            # Whole, not unwrapped. An earlier cut returned
-            # `deleted.get("VendorCredit") or deleted`, which silently dropped
-            # `time` and would drop any key QBO adds in future — the opposite
-            # of what #35 asked for. The caller can reach the entity at
-            # `["VendorCredit"]`; it cannot recover a field we threw away.
-            return deleted
-
-        # Anything else means None, and None means QuickBooks sent a Fault the
-        # SDK dropped on the floor: client.make_request does
-        #     if "Fault" in result: self.handle_exceptions(result["Fault"])
-        # and handle_exceptions loops over results["Error"], so an EMPTY Error
-        # list raises nothing, the function returns, and make_request falls off
-        # the end returning None. Verified against the installed SDK.
-        #
-        # So this branch is the one place we know LEAST about whether the
-        # credit is gone. An earlier cut answered 200 {"status": "Deleted"}
-        # here, which invents the outcome rather than preserving it and tells
-        # an operator reconciling a correction to stop looking at a credit that
-        # may still be in the books. Refuse instead; run_qbo_write logs it and
-        # answers 500.
-        raise QboUnavailable(
-            f"QuickBooks returned no usable response deleting VendorCredit "
-            f"{entity_id}. It sent a Fault the SDK discarded, so whether the "
-            f"credit was deleted is unknown — re-read it before retrying."
+        answer = await self._delete_confirmed(
+            VendorCredit, company_id, entity_id, label="VendorCredit"
         )
+        # A lost answer reaches here only when the re-read found the credit gone.
+        return answer or {"VendorCredit": {"Id": str(entity_id), "status": "Deleted"}}
 
     # -------------------------------------------------------------------------
     # Item

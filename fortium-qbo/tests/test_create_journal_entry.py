@@ -1,12 +1,8 @@
-"""Tests for the JournalEntry create and void service methods."""
+"""Tests for the JournalEntry create service method and routes."""
 
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
-
-import pytest
-
-from app.exceptions import QboNotFound
 
 from app.services import qbo_service as qbo_service_module
 from app.services.qbo_service import QBOService
@@ -256,92 +252,6 @@ def test_create_journal_entry_handles_null_refs(monkeypatch):
     assert detail.DepartmentRef is None
     assert detail.TaxCodeRef is None
     assert detail.Entity is None
-
-
-# ---------------------------------------------------------------------------
-# void_journal_entry
-# ---------------------------------------------------------------------------
-
-
-def test_void_journal_entry_success(monkeypatch):
-    svc = _make_service()
-    monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
-
-    captured = {}
-
-    def _fake_post(url, data, params=None):
-        captured["url"] = url
-        captured["data"] = data
-        captured["params"] = params
-        return {"JournalEntry": {"Id": "78862", "SyncToken": "1", "void": True}}
-
-    fake_client = SimpleNamespace(
-        api_url="https://quickbooks.api.intuit.com/v3",
-        company_id="9130000000000",
-        post=_fake_post,
-    )
-    monkeypatch.setattr(svc, "_get_client", lambda _co: fake_client)
-
-    fake_je = SimpleNamespace(Id="78862", SyncToken="0")
-    monkeypatch.setattr(
-        qbo_service_module.JournalEntry, "get",
-        classmethod(lambda cls, _id, qb=None: fake_je),
-        raising=True,
-    )
-
-    result = _run(svc.void_journal_entry(1, 78862))
-
-    assert captured["url"] == "https://quickbooks.api.intuit.com/v3/company/9130000000000/journalentry"
-    assert captured["params"] == {"operation": "update", "include": "void"}
-    import json
-    body = json.loads(captured["data"])
-    assert body["Id"] == "78862"
-    assert body["SyncToken"] == "0"
-    assert body["sparse"] is True
-    # Result is the JournalEntry rebuilt from the response, dict-form
-    assert result["Id"] == "78862"
-
-
-def test_void_journal_entry_lost_acknowledgement_is_never_success(monkeypatch):
-    # client.post returns None when QuickBooks sends a Fault with an empty
-    # Error list; that is an unknown outcome, never {"status": "Voided"}.
-    from app.exceptions import QboUnavailable
-    svc = _make_service()
-    monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
-    posts = []
-    fake_client = SimpleNamespace(
-        api_url="https://quickbooks.api.intuit.com/v3",
-        company_id="9130000000000",
-        post=lambda url, data, params=None: posts.append(url),
-    )
-    monkeypatch.setattr(svc, "_get_client", lambda _co: fake_client)
-    monkeypatch.setattr(
-        qbo_service_module.JournalEntry, "get",
-        classmethod(lambda cls, _id, qb=None: SimpleNamespace(Id="78862", SyncToken="0")),
-        raising=True,
-    )
-
-    with pytest.raises(QboUnavailable):
-        _run(svc.void_journal_entry(1, 78862))
-    assert len(posts) == 1
-
-
-def test_void_journal_entry_not_found(monkeypatch):
-    svc = _make_service()
-    monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
-    monkeypatch.setattr(svc, "_get_client", lambda _co: SimpleNamespace())
-
-    monkeypatch.setattr(
-        qbo_service_module.JournalEntry, "get",
-        classmethod(lambda cls, _id, qb=None: None),
-        raising=True,
-    )
-
-    # QboNotFound rather than ValueError since #15 — the status travels with
-    # the exception now instead of being inferred by the handler.
-    with pytest.raises(QboNotFound, match="JournalEntry 555 not found") as caught:
-        _run(svc.void_journal_entry(1, 555))
-    assert caught.value.status_code == 404
 
 
 # ---------------------------------------------------------------------------

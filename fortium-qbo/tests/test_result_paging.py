@@ -1054,13 +1054,7 @@ def test_recurring_transaction_has_no_id_to_order_by():
 
 
 def _router_schema(module):
-    """Generated OpenAPI for one router, independent of app.main.
-
-    Not `app.main.app` — it mounts StaticFiles from a relative path, so
-    importing it only works with the working directory set to fortium-qbo,
-    and the suite is run from the repo root. The router objects are the thing
-    under test anyway: the offset parameter is declared on the handler.
-    """
+    """Generated OpenAPI for one router: the offset parameter is declared on the handler."""
     app = FastAPI()
     app.include_router(module.router)
     return app.openapi()

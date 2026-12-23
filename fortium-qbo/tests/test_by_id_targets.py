@@ -65,14 +65,15 @@ READS = {
 
 # (method, path) -> (request body, record type, what is done to it, in order)
 OTHERS = {
-    ("DELETE", "/api/bills/{bill_id}"): (None, "Bill", ["read", "delete"]),
-    ("DELETE", "/api/invoices/{invoice_id}"): (None, "Invoice", ["read", "delete"]),
-    ("DELETE", "/api/vendor-credits/{entity_id}"): (None, "VendorCredit", ["read", "delete"]),
+    ("DELETE", "/api/bills/{bill_id}"): (None, "Bill", ["read", "delete", "read"]),
+    ("DELETE", "/api/invoices/{invoice_id}"): (None, "Invoice", ["read", "delete", "read"]),
+    ("DELETE", "/api/journal-entries/{entity_id}"): (
+        None, "JournalEntry", ["read", "delete", "read"]),
+    ("DELETE", "/api/vendor-credits/{entity_id}"): (
+        None, "VendorCredit", ["read", "delete", "read"]),
     ("POST", "/api/bill-payments/{entity_id}/void"): (
         None, "BillPayment", ["read", "update+void", "read"]),
     ("POST", "/api/invoices/{invoice_id}/void"): (None, "Invoice", ["read", "void", "read"]),
-    ("POST", "/api/journal-entries/{entity_id}/void"): (
-        None, "JournalEntry", ["read", "update+void"]),
     ("POST", "/api/payments/{entity_id}/void"): (
         None, "Payment", ["read", "update+void", "read"]),
     ("POST", "/api/accounts/{account_id}/activate"): (None, "Account", ["read", "update"]),
@@ -91,6 +92,8 @@ OTHERS = {
 }
 
 BY_BILL = ("GET", "/api/bill-payments/by-bill/{bill_id}")
+# QuickBooks has no journal entry void, so this refuses without sending anything.
+VOID_JOURNAL_ENTRY = ("POST", "/api/journal-entries/{entity_id}/void")
 
 CASES = {("GET", path): (None, entity, ["read"]) for path, entity in READS.items()} | OTHERS
 
@@ -103,6 +106,7 @@ def _realm(company_id):
 def wire(monkeypatch):
     """The app with QuickBooks replaced at the network call. Yields the requests sent."""
     sent = []
+    done = {}  # record -> the delete or void it has had
     names = {name.lower(): name for name in QuickBooks._BUSINESS_OBJECTS}
 
     def process_request(self, request_type, url, headers="", params="", data=""):
@@ -118,13 +122,20 @@ def wire(monkeypatch):
         else:
             record_id = json.loads(data)["Id"]
             action = "+".join(params[k] for k in ("operation", "include") if k in params)
-        sent.append((action, realm, names[kind], record_id))
+        record = (realm, names[kind], record_id)
+        sent.append((action, *record))
+        if action == "read" and done.get(record) == "delete":
+            return _answer({"Fault": {"type": "ValidationFault", "Error": [
+                {"Message": "Object Not Found", "Detail": "gone", "code": "610"}]}})
+        if action == "delete" or action.endswith("void"):
+            done[record] = action
+        voided = {"TotalAmt": 0, "PrivateNote": "Voided"} if record in done else {}
         # The record answers with the id it was asked for, so a write built
         # from a wrongly fetched record carries the wrong id too. Active is
         # neither True nor False, so no update is skipped as already done.
         return _answer({names[kind]: {
             "Id": record_id, "SyncToken": "7", "TotalAmt": 10, "Active": "unset",
-            "LinkedTxn": [{"TxnId": LINKED_PAYMENT, "TxnType": "BillPaymentCheck"}],
+            "LinkedTxn": [{"TxnId": LINKED_PAYMENT, "TxnType": "BillPaymentCheck"}], **voided,
         }})
 
     def _answer(body):
@@ -148,10 +159,10 @@ def wire(monkeypatch):
     return sent
 
 
-def _call(method, path, body=None):
+def _call(method, path, body=None, status=200):
     url = path[: path.index("{")] + str(RECORD) + path[path.index("}") + 1 :]
     response = TestClient(app).request(method, url, params={"company_id": COMPANY}, json=body)
-    assert response.status_code == 200, response.text
+    assert response.status_code == status, response.text
 
 
 @pytest.mark.parametrize("route", CASES, ids=" ".join)
@@ -172,6 +183,12 @@ def test_payments_by_bill_reads_the_named_bill_and_only_its_payments(wire):
     assert f"Id in ('{LINKED_PAYMENT}')" in query[2]
 
 
+def test_voiding_a_journal_entry_sends_nothing(wire):
+    _call(*VOID_JOURNAL_ENTRY, status=400)
+
+    assert wire == []
+
+
 def test_every_by_id_route_is_in_the_table():
     """A new by-id route has to say which requests it sends."""
     served = {
@@ -184,4 +201,4 @@ def test_every_by_id_route_is_in_the_table():
         and "_id}" in route.path
     }
 
-    assert served == set(CASES) | {BY_BILL}
+    assert served == set(CASES) | {BY_BILL, VOID_JOURNAL_ENTRY}

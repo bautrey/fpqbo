@@ -112,15 +112,37 @@ async def create_journal_entry(
 async def void_journal_entry(
     entity_id: int,
     company_id: int = Query(..., description="QBO company ID"),
+) -> dict[str, Any]:
+    """Always refused with a 400: QuickBooks has no void for journal entries.
+
+    Nothing is sent to QuickBooks. This route used to answer 200 while the
+    entry stayed posted (#133). Use `DELETE /api/journal-entries/{entity_id}`.
+    """
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            f"QuickBooks cannot void a journal entry, so entry {entity_id} is unchanged. "
+            f"To take it out of the books, use DELETE /api/journal-entries/{entity_id}."
+        ),
+    )
+
+
+@router.delete("/{entity_id}", response_model=dict[str, Any])
+async def delete_journal_entry(
+    entity_id: int,
+    company_id: int = Query(..., description="QBO company ID"),
     qbo: QBOService = Depends(_get_service),
 ) -> dict[str, Any]:
-    """Void a specific journal entry by ID."""
-    try:
-        return await qbo.void_journal_entry(company_id, entity_id)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"QBO API error: {e}")
+    """Delete a journal entry in QBO.
+
+    200 once a re-read shows it gone. 404 when no such entry exists, 400 when
+    QuickBooks refuses. After a 500 or 503, re-read it before retrying.
+    """
+    return await run_qbo_write(
+        qbo.delete_journal_entry(company_id, entity_id),
+        entity="journal entry delete",
+        has_body=False,
+    )
 
 
 @router.get("/{entity_id}", response_model=dict[str, Any])

@@ -4,13 +4,10 @@ Body-taking POST create/update endpoints must distinguish *client* errors (bad
 request → 4xx) from *server* errors (real QBO failures → 5xx), and must log the
 5xx path so genuine failures leave a breadcrumb.
 
-Scope note, now partly historical: the older not-found-semantic endpoints
-(POST void, DELETE) do NOT use this helper, because they map a missing entity
-to 404 and the uniform ValueError→400 below would have clobbered it. That
-hazard ended with #15 — not-found is `QboNotFound`, an `HTTPException` the
-guard re-raises untouched — so those endpoints could adopt this helper and
-would gain the 500 logging by doing so. They have not been converted; new
-ones (`POST /bill-payments/{id}/void`, `POST /payments/{id}/void`) use it.
+The deletes and voids use it too, with ``has_body=False`` (the journal entry
+void excepted: it sends nothing and always answers 400). A missing entity
+stays a 404 there: it is `QboNotFound`, an `HTTPException` the guard re-raises
+untouched. The bill update is the one write with a handler of its own.
 
 Since #15 the service signals its own conditions with typed exceptions —
 ``QboNotFound`` (404), ``QboCompanyDisconnected`` (409), ``QboUnavailable``

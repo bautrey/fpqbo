@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 import pytest
 
+from quickbooks.exceptions import ObjectNotFoundException
+
 from app.services import qbo_service as qbo_service_module
 from app.services.qbo_service import QBOService
 
@@ -651,13 +653,20 @@ def test_delete_invoice_success(monkeypatch):
     monkeypatch.setattr(svc, "_get_company", lambda _cid: SimpleNamespace(realm_id="r1"))
     monkeypatch.setattr(svc, "_get_client", lambda _co: SimpleNamespace())
 
-    fake_invoice = SimpleNamespace(delete=lambda qb=None: None)
+    held = {}
 
-    monkeypatch.setattr(
-        qbo_service_module.Invoice, "get",
-        classmethod(lambda cls, _id, qb=None: fake_invoice),
-        raising=True,
-    )
+    def _delete(qb=None):
+        held.clear()
+        return {"Invoice": {"status": "Deleted"}}
+
+    held["91390"] = SimpleNamespace(delete=_delete)
+
+    def _get(cls, entity_id, qb=None):
+        if str(entity_id) not in held:
+            raise ObjectNotFoundException("Object Not Found", 610, "")
+        return held[str(entity_id)]
+
+    monkeypatch.setattr(qbo_service_module.Invoice, "get", classmethod(_get), raising=True)
 
     result = _run(svc.delete_invoice(1, 91390))
 
@@ -833,6 +842,25 @@ def test_update_bill_other_validation_error_raises_400(monkeypatch):
         ))
 
     assert exc_info.value.status_code == 400
+
+
+def test_update_bill_throttle_is_503_like_every_other_write():
+    """The SDK raises 3001 as a ValidationException, but it is a retry, not a bad request (#86)."""
+    from fastapi import HTTPException
+    from quickbooks.exceptions import ValidationException
+
+    from app.routers import bills as bills_router
+
+    async def _fake_update(company_id, bill_id, sparse_payload):
+        raise ValidationException("ThrottleExceeded", error_code=3001, detail="")
+
+    with pytest.raises(HTTPException) as exc_info:
+        _run(bills_router.update_bill(
+            bill_id=90458, company_id=1, sparse_payload={"SyncToken": "1"},
+            qbo=SimpleNamespace(update_bill=_fake_update),
+        ))
+
+    assert exc_info.value.status_code == 503
 
 
 def test_update_bill_refusal_is_logged_without_detail(monkeypatch, caplog):

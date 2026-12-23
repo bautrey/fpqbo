@@ -154,12 +154,8 @@ async def void_bill_payment(
     `already_voided: true` rather than an error, because the caller is a
     reconciler that re-runs over the same set.
 
-    Wrapped in `run_qbo_write`, which the older void and delete endpoints are
-    not. Their carve-out exists because the helper maps `ValueError` to 400
-    and not-found used to be a `ValueError`, so wrapping them would have
-    turned a 404 into a 400. Since #15 not-found is `QboNotFound`, an
-    `HTTPException` the helper re-raises untouched — and the helper logs its
-    500s with a traceback, which a hand-rolled clause here would not.
+    200 only once a re-read shows it voided. After a 500 or 503, re-read it
+    before retrying.
     """
     return await run_qbo_write(
         qbo.void_bill_payment(company_id, entity_id),

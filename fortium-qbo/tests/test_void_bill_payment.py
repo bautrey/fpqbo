@@ -93,7 +93,10 @@ class _FakeBillPayment:
             raise type(self).void_raises
         if type(self).ack_lost:
             return None  # SDK: a Fault with an empty Error list
+        # Read back from the sandbox 2026-12-23 (payments 413 and 415).
         self.TotalAmt = 0.0
+        self.Line = []
+        self.PrivateNote = "Voided"
         self.SyncToken = str(int(self.SyncToken) + 1)
         return {"BillPayment": {"Id": self.Id}}
 
@@ -192,10 +195,9 @@ def test_the_route_is_behind_the_api_key():
 def test_a_404_from_the_service_reaches_the_caller_as_404():
     """Through `run_qbo_write`, whose HTTPException guard re-raises it.
 
-    An earlier draft of this endpoint hand-rolled its try/except, citing the
-    carve-out that keeps the older void and delete endpoints out of the
-    helper. That reasoning stopped being true at #15: not-found is no longer a
-    ValueError, so the helper's ValueError->400 branch cannot reach it. The
+    An earlier draft of this endpoint hand-rolled its try/except. Since #15
+    not-found is not a ValueError, so the helper's ValueError->400 branch
+    cannot reach it. The
     hand-rolled version's real cost was that it logged nothing on a 500.
     """
 
@@ -266,9 +268,11 @@ def test_the_void_is_not_retried_after_a_transient_fault(monkeypatch):
 
     monkeypatch.setattr(_FakeBillPayment, "get", classmethod(_flaky_get))
 
-    with pytest.raises(Exception):
-        _run(svc.void_bill_payment(company_id=2, entity_id=659))
+    # The re-read is a read, so it is retried; the void is not.
+    monkeypatch.setattr("app.services.qbo_service.QBO_RETRY_BACKOFF_SECONDS", (0, 0))
+    result = _run(svc.void_bill_payment(company_id=2, entity_id=659))
 
+    assert result["TotalAmt"] == 0.0
     assert _FakeBillPayment.calls.count("void") == 1, (
         f"void fired {_FakeBillPayment.calls.count('void')} times: "
         f"{_FakeBillPayment.calls}"
