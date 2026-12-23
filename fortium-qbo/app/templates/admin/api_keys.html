@@ -213,7 +213,7 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                <button type="button" class="btn btn-success" id="createKeyButton" onclick="createApiKey()">
+                <button type="button" class="btn btn-success" id="createKeyButton" autocomplete="off" onclick="createApiKey()">
                     <i class="bi bi-key me-2"></i>Create Key
                 </button>
             </div>
@@ -240,14 +240,14 @@
                 <button type="button" class="btn btn-outline-secondary" id="copyKeyButton" onclick="copyApiKey()">Copy key</button>
                 <p id="copyKeyNote" class="mt-2 mb-0" role="status"></p>
                 <div class="form-check mt-3">
-                    <input class="form-check-input" type="checkbox" id="keyCopied">
+                    <input class="form-check-input" type="checkbox" id="keyCopied" autocomplete="off">
                     <label class="form-check-label" for="keyCopied">
                         I have copied this key and stored it somewhere safe.
                     </label>
                 </div>
             </div>
             <div class="modal-footer">
-                <button type="button" class="btn btn-primary" id="newKeyDone" onclick="finishNewKey()" disabled>Done</button>
+                <button type="button" class="btn btn-primary" id="newKeyDone" autocomplete="off" onclick="finishNewKey()" disabled>Done</button>
             </div>
         </div>
     </div>
@@ -256,6 +256,8 @@
 
 {% block extra_js %}
 <script>
+let creatingKey = false;
+
 async function createApiKey() {
     const name = document.getElementById('keyName').value.trim();
     const companyId = document.getElementById('companyId').value;
@@ -268,6 +270,7 @@ async function createApiKey() {
     // A second click would make a second key and replace the first on screen.
     const createButton = document.getElementById('createKeyButton');
     createButton.disabled = true;
+    creatingKey = true;
 
     try {
         const response = await fetch('/admin/api-keys/', {
@@ -282,18 +285,17 @@ async function createApiKey() {
 
         const result = await response.json();
 
-        createButton.disabled = false;
-
         if (response.ok) {
+            creatingKey = false;
             showNewKey(result.api_key);
-        } else {
-            alert('Error: ' + (result.detail || 'Failed to create API key'));
+            return;  // The button stays off: its dialog is still fading out.
         }
+        alert('Error: ' + (result.detail || 'Failed to create API key'));
     } catch (error) {
         alert('Error: ' + error.message);
-    } finally {
-        createButton.disabled = false;
     }
+    creatingKey = false;
+    createButton.disabled = false;
 }
 
 function showNewKey(apiKey) {
@@ -319,7 +321,7 @@ function warnKeyNotCopied(event) {
 
 // Closing the create dialog while a key is being made could leave that key unseen.
 document.getElementById('createKeyModal').addEventListener('hide.bs.modal', (event) => {
-    if (document.getElementById('createKeyButton').disabled) event.preventDefault();
+    if (creatingKey) event.preventDefault();
 });
 
 function finishNewKey() {
