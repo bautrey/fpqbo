@@ -355,6 +355,70 @@ def test_a_waiting_request_reuses_the_refresh_that_just_finished(world):
     assert world.intuit.rejected == []
 
 
+def test_a_shutdown_waits_for_a_background_refresh_to_save(world):
+    # Once Intuit has rotated the token, exiting before the commit would leave
+    # the company with a dead one.
+    from app.services.token_refresh_scheduler import TokenRefreshScheduler
+
+    world.intuit.delay = 0.5
+
+    async def go():
+        sched = TokenRefreshScheduler()
+        sched._running = True
+        sched._task = asyncio.create_task(sched._refresh_expiring_tokens())
+        while not world.intuit.started.is_set():
+            await asyncio.sleep(0.01)
+        await sched.stop()
+        return world.row().refresh_token  # what the process would exit with
+
+    assert asyncio.run(go()) == "r1"
+
+
+def test_requests_queued_behind_a_failed_refresh_do_not_each_retry_it(world):
+    from app.exceptions import QboUnavailable
+
+    world.intuit.live = "somebody else's"  # Intuit refuses the stored token
+    refused = []
+
+    def run():
+        try:
+            _request_refresh(world)
+        except QboUnavailable as exc:
+            refused.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    threads[0].start()
+    assert world.intuit.started.wait(5)
+    for t in threads[1:]:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert len(refused) == 4
+    assert len(world.intuit.rejected) == 1
+
+    # A request that arrives afterwards does try again.
+    run()
+    assert len(world.intuit.rejected) == 2
+
+
+def test_a_request_gives_up_on_a_refresh_that_hangs(world, monkeypatch):
+    from app.exceptions import QboUnavailable
+    from app.services import qbo_service
+
+    monkeypatch.setattr(qbo_service, "REFRESH_WAIT_SECONDS", 0.2, raising=False)
+    world.intuit.delay = 1.5
+    holder = threading.Thread(target=_request_refresh, args=(world,))
+    holder.start()
+    assert world.intuit.started.wait(5)
+    start = time.perf_counter()
+    try:
+        with pytest.raises(QboUnavailable):
+            _request_refresh(world)
+        assert time.perf_counter() - start < 1
+    finally:
+        holder.join(20)
+
+
 def test_a_disconnect_during_a_refresh_stays_disconnected(world, monkeypatch):
     from app.routers import qbo_oauth
 
@@ -450,10 +514,13 @@ def test_a_refresh_takes_its_connection_before_the_lock():
     events = []
 
     class _Lock:
-        def __enter__(self):
-            events.append("lock")
+        failures = 0
 
-        def __exit__(self, *a):
+        def acquire(self, timeout):
+            events.append("lock")
+            return True
+
+        def release(self):
             events.append("unlock")
 
     company = SimpleNamespace(

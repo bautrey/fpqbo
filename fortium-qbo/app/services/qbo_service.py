@@ -90,6 +90,10 @@ QBO_MINOR_VERSION = 69
 # Token refresh buffer - refresh if expiring within this time
 TOKEN_REFRESH_BUFFER = timedelta(minutes=5)
 
+# How long to wait for another refresh of the same company. Waiters hold a pool
+# connection and a worker thread, so a hung Intuit must not keep them for long.
+REFRESH_WAIT_SECONDS = 10
+
 # Bounded retry for transient QBO faults (e.g. the intermittent
 # "QB Severe Exception 10000" 500s QBO returns on entity reads).
 # 1 initial attempt + 2 retries, backing off 1s then 2s.
@@ -885,17 +889,38 @@ class QBOService:
         """Refresh `company` if `due` still holds once its lock is ours.
 
         Blocks on the pool, the lock and Intuit: call it in a thread. The
-        connection comes before the lock (see `refresh_lock`), and the row is
+        connection comes before the lock (see `RefreshLock`), and the row is
         re-read inside it because another refresh or a disconnect may have
         just finished.
+
+        Raises:
+            QboUnavailable: the refresh failed, or the one this call waited for
+                failed or did not finish in time.
         """
         self.db.connection()
-        with refresh_lock(company.id):
+        lock = refresh_lock(company.id)
+        failures = lock.failures
+        if not lock.acquire(timeout=REFRESH_WAIT_SECONDS):
+            logger.error("Token refresh for company %s is still running", company.code)
+            raise QboUnavailable(
+                f"A token refresh for {company.code} is still running. Try again shortly."
+            )
+        try:
             self.db.refresh(company)
             if not due(company):
                 return False
-            self._refresh_token(company)
+            if lock.failures != failures:
+                raise QboUnavailable(
+                    f"A token refresh for {company.code} just failed. Try again shortly."
+                )
+            try:
+                self._refresh_token(company)
+            except Exception:
+                lock.failures += 1
+                raise
             return True
+        finally:
+            lock.release()
 
     def _ensure_fresh_token(self, company: QboCompany) -> None:
         """Refresh a stale token; 409 if the company was disconnected meanwhile."""

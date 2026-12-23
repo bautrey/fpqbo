@@ -35,6 +35,7 @@ class TokenRefreshScheduler:
     def __init__(self):
         self._task: asyncio.Task | None = None
         self._running = False
+        self._job: asyncio.Future | None = None
 
     async def start(self):
         """Start the background refresh task."""
@@ -55,6 +56,10 @@ class TokenRefreshScheduler:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        if self._job:
+            # Cancelling the task leaves the job's thread running. Intuit may have
+            # rotated a token already, so exiting before its commit would lose it.
+            await asyncio.wait({self._job})
         logger.info("Token refresh scheduler stopped")
 
     async def _refresh_loop(self):
@@ -75,9 +80,10 @@ class TokenRefreshScheduler:
         """Refresh all tokens that are expiring soon."""
         # The whole job runs in one worker thread, so neither a pool wait nor
         # Intuit blocks the event loop (outage 2026-12-10), and a shutdown that
-        # cancels this await cannot strand a connection or lose a rotated token:
-        # the thread finishes its commit and closes its own session.
-        await run_in_threadpool(self._refresh_expiring)
+        # cancels this await cannot strand a connection: the thread closes its
+        # own session. `stop` waits for the shielded job.
+        self._job = asyncio.ensure_future(run_in_threadpool(self._refresh_expiring))
+        await asyncio.shield(self._job)
 
     def _refresh_expiring(self):
         # No expiry on commit: reading a company after its refresh commits would

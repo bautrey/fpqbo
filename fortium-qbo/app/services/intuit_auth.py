@@ -20,12 +20,8 @@ class AuthClient(_IntuitAuthClient):
         return super().request(method, url, **kwargs)
 
 
-_locks: dict[int, threading.Lock] = {}
-_locks_guard = threading.Lock()
-
-
-def refresh_lock(company_id: int) -> threading.Lock:
-    """The lock every writer of this company's tokens holds.
+class RefreshLock:
+    """Held by every writer of one company's tokens.
 
     Intuit rotates the refresh token on each refresh, so two overlapping
     refreshes would leave one spending a dead token. Take it with a pool
@@ -33,5 +29,32 @@ def refresh_lock(company_id: int) -> threading.Lock:
     hold connections, so an owner still waiting for one could be waiting on
     them. One process serves this app, so a thread lock is enough.
     """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # Refreshes that failed. A waiter that sees it move knows the one it
+        # waited for failed, and need not repeat it.
+        self.failures = 0
+
+    def acquire(self, timeout: float = -1) -> bool:
+        return self._lock.acquire(timeout=timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> "RefreshLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+_locks: dict[int, RefreshLock] = {}
+_locks_guard = threading.Lock()
+
+
+def refresh_lock(company_id: int) -> RefreshLock:
+    """The one lock for this company."""
     with _locks_guard:
-        return _locks.setdefault(company_id, threading.Lock())
+        return _locks.setdefault(company_id, RefreshLock())
