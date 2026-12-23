@@ -282,6 +282,8 @@ async function createApiKey() {
 
         const result = await response.json();
 
+        createButton.disabled = false;
+
         if (response.ok) {
             showNewKey(result.api_key);
         } else {
@@ -301,16 +303,10 @@ function showNewKey(apiKey) {
     const newKeyModal = document.getElementById('newKeyModal');
     newKeyModal.addEventListener(
         'shown.bs.modal', () => document.getElementById('copyKeyButton').focus(), {once: true});
-    const show = () => bootstrap.Modal.getOrCreateInstance(newKeyModal).show();
-
-    // The create dialog may already be gone: Cancel works while the request runs.
     const createModal = document.getElementById('createKeyModal');
-    if (createModal.classList.contains('show')) {
-        createModal.addEventListener('hidden.bs.modal', show, {once: true});
-        bootstrap.Modal.getInstance(createModal).hide();
-    } else {
-        show();
-    }
+    createModal.addEventListener(
+        'hidden.bs.modal', () => bootstrap.Modal.getOrCreateInstance(newKeyModal).show(), {once: true});
+    bootstrap.Modal.getInstance(createModal).hide();
 }
 
 function keyIsCopied() {
@@ -321,7 +317,14 @@ function warnKeyNotCopied(event) {
     if (!keyIsCopied()) event.preventDefault();
 }
 
+// Closing the create dialog while a key is being made could leave that key unseen.
+document.getElementById('createKeyModal').addEventListener('hide.bs.modal', (event) => {
+    if (document.getElementById('createKeyButton').disabled) event.preventDefault();
+});
+
 function finishNewKey() {
+    // Cleared first: the browser may keep this page for the Back button.
+    document.getElementById('newKeyValue').textContent = '';
     window.location.href = '/admin/api-keys?message=created';
 }
 
