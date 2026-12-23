@@ -1,6 +1,6 @@
-"""DELETE on a bill or an invoice says "Deleted" only when QuickBooks did (#130, #30).
+"""DELETE says "Deleted" only when QuickBooks did (#130, #30, #133).
 
-Both routes built their own {"status": "Deleted"} answer whatever the SDK
+The bill and invoice routes built their own {"status": "Deleted"} answer whatever the SDK
 returned, so a delete whose answer was lost read as a success. They also
 answered 500 for a record that is not there, and logged no refusal.
 """
@@ -21,6 +21,7 @@ from app.services.qbo_service import QBOService
 ROUTES = [
     pytest.param(bills, "Bill", "/bills/71903", id="bill"),
     pytest.param(invoices, "Invoice", "/invoices/71903", id="invoice"),
+    pytest.param(journal_entries, "JournalEntry", "/journal-entries/71903", id="journal-entry"),
 ]
 
 
@@ -47,7 +48,7 @@ class _Client:
     def delete_object(self, *args, **kwargs):
         return self._answer("delete")
 
-    # A journal entry void posts for itself.
+    # A bill update posts for itself.
     api_url, company_id = "https://qbo.test/v3", "r1"
     post = delete_object
 
@@ -128,15 +129,14 @@ def test_a_delete_that_fails_in_transit_is_sent_once_and_logged(
     "module,entity,path,method,body",
     [
         (bills, "Bill", "/bills/71903", "POST", {"SyncToken": "3"}),
-        (journal_entries, "JournalEntry", "/journal-entries/71903/void", "POST", None),
         (vendor_credits, "VendorCredit", "/vendor-credits/71903", "DELETE", None),
     ],
-    ids=["bill-update", "journal-entry-void", "vendor-credit-delete"],
+    ids=["bill-update", "vendor-credit-delete"],
 )
 def test_every_lost_answer_is_a_503_and_is_logged(
     monkeypatch, caplog, module, entity, path, method, body
 ):
-    """#60: the bill update answered 200 "Updated". The other two logged nothing."""
+    """#60: the bill update answered 200 "Updated". The vendor credit delete logged nothing."""
     with caplog.at_level(logging.ERROR, logger=mod.__name__):
         res = _send(monkeypatch, module, path, _Client(entity), method, body)
 
@@ -145,20 +145,12 @@ def test_every_lost_answer_is_a_503_and_is_logged(
     assert "71903" in caplog.text and "outcome unknown" in caplog.text
 
 
-@pytest.mark.parametrize(
-    "answers,status,calls",
-    [
-        ({"read": ObjectNotFoundException("Object Not Found", 610, "")}, 404, ["read"]),
-        ({"delete": QuickbooksException("Account Period Closed", 6200, "")}, 400, ["read", "delete"]),
-        ({"delete": None}, 503, ["read", "delete"]),
-    ],
-    ids=["missing", "refused", "lost-answer"],
-)
-def test_a_journal_entry_void_answers_the_same_way(monkeypatch, answers, status, calls):
-    """#86: its own handler answered a refusal and a missing entry with 500."""
-    client = _Client("JournalEntry", **answers)
+def test_a_journal_entry_void_is_refused_and_sends_nothing(monkeypatch):
+    """#133: it answered 200 and QuickBooks left the entry posted."""
+    client = _Client("JournalEntry", delete={"JournalEntry": {"Id": "71903"}})
 
     res = _send(monkeypatch, journal_entries, "/journal-entries/71903/void", client, "POST")
 
-    assert res.status_code == status, res.text
-    assert client.calls == calls
+    assert res.status_code == 400, res.text
+    assert "DELETE /api/journal-entries/71903" in res.json()["detail"]
+    assert client.calls == []

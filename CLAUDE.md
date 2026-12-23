@@ -138,7 +138,8 @@ All `/api/*` endpoints require `X-API-Key` header.
 | POST | `/api/payments/{id}/void` | Void a client payment, reopening its invoices (idempotent; returns `already_voided`) |
 | POST | `/api/vendor-credits/` | Create a vendor credit (accepts `Request-Id`) |
 | POST | `/api/journal-entries/` | Create a journal entry |
-| POST | `/api/journal-entries/{id}/void` | Void a journal entry |
+| POST | `/api/journal-entries/{id}/void` | Always 400: QuickBooks cannot void a journal entry; delete it (#133) |
+| DELETE | `/api/journal-entries/{id}` | Delete a journal entry |
 | DELETE | `/api/bills/{bill_id}` | Delete a bill |
 | DELETE | `/api/invoices/{invoice_id}` | Delete an invoice |
 | POST | `/api/invoices/` | Create an invoice (closed field list; only given fields are sent; `Request-Id` honored) |
@@ -148,7 +149,7 @@ All `/api/*` endpoints require `X-API-Key` header.
 
 **`Request-Id`:** the vendor, account and vendor-credit creates take an optional `Request-Id` header (1 to 50 characters of `A-Za-z0-9_-`, else 400 before any QBO call). It goes to QBO as `requestid`, and a repeat of the same id returns the original result instead of creating a second record. Use a fresh id per operation. The activate/deactivate routes don't take one: QBO would replay an earlier answer, and they're already idempotent.
 
-**Write-route error codes:** when QBO refuses a write that goes through `run_qbo_write` (every create, vendor/account activate and deactivate, payment, bill-payment and journal-entry void, bill, invoice and vendor-credit delete), the route answers 400 with `detail` = `QBO refused: <QBO's own text>`. A stale SyncToken (5010) is 409, a throttle (3001) is 503. Auth, severe, unsupported and not-found faults stay 500 `QBO API error: ...`. Bill update has its own handler with the same codes, plus 409 for 5310. A delete or void of a record that does not exist is 404. A 503 whose text says the outcome is unknown means QuickBooks' answer was lost: re-read before retrying. On a create, a 400 without the `QBO refused:` prefix means the payload failed before anything was sent. Once `save()` starts, anything other than a Fault QBO returned answers 500 `QBO API error: The <entity> create may have reached QuickBooks, ... Re-read before retrying.` That includes the SDK's code-10000 HTTP or JSON errors. Never retry a create on that 500 without re-reading first, or pass a Request-Id where the route takes one (#89).
+**Write-route error codes:** when QBO refuses a write that goes through `run_qbo_write` (every create, vendor/account activate and deactivate, payment and bill-payment void, bill, invoice, journal-entry and vendor-credit delete), the route answers 400 with `detail` = `QBO refused: <QBO's own text>`. A stale SyncToken (5010) is 409, a throttle (3001) is 503. Auth, severe, unsupported and not-found faults stay 500 `QBO API error: ...`. Bill update has its own handler with the same codes, plus 409 for 5310. A delete or void of a record that does not exist is 404. A 503 whose text says the outcome is unknown means QuickBooks' answer was lost: re-read before retrying. On a create, a 400 without the `QBO refused:` prefix means the payload failed before anything was sent. Once `save()` starts, anything other than a Fault QBO returned answers 500 `QBO API error: The <entity> create may have reached QuickBooks, ... Re-read before retrying.` That includes the SDK's code-10000 HTTP or JSON errors. Never retry a create on that 500 without re-reading first, or pass a Request-Id where the route takes one (#89).
 
 **`active_only=false`** returns inactive rows too (it sends `Active IN (true, false)`; before 2026-11-24 it sent no Active filter and QBO hid inactive rows).
 

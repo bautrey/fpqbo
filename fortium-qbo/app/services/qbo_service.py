@@ -2730,7 +2730,7 @@ class QBOService:
     ) -> dict[str, Any]:
         """Void a BillPayment in QBO.
 
-        No hand-rolled request needed, unlike `void_journal_entry`: BillPayment
+        No hand-rolled request needed: BillPayment
         carries the SDK's `VoidMixin`, which maps it to
         `operation=update&include=void`, so `bp.void(qb=client)` is the whole
         operation.
@@ -3061,53 +3061,18 @@ class QBOService:
         je = _build()
         return await _save_new(lambda: je.save(qb=client), "journal entry")
 
-    async def void_journal_entry(
+    async def delete_journal_entry(
         self, company_id: int, entity_id: int
     ) -> dict[str, Any]:
-        """Void a JournalEntry in QBO.
+        """Delete a JournalEntry in QBO.
 
-        QBO has no first-class void endpoint for JournalEntry; the SDK's
-        VoidMixin is not applied to this object. We fetch the JE for its
-        SyncToken, then issue a sparse update with operation=update&include=void
-        against the journalentry endpoint.
-
-        Args:
-            company_id: QBO company ID
-            entity_id: QBO JournalEntry ID to void
-
-        Returns:
-            Voided JournalEntry as dict
+        There is no void to offer instead: the SDK has none for this entity,
+        and the sparse update with include=void that this service
+        used to send answered 200 and left the entry posted (#133).
         """
-        import json as _json
-
-        company = self._get_company(company_id)
-        client = await self._client(company)
-
-        je = await self._fetch_by_id(
-            JournalEntry, entity_id, client=client,
-            op="void_journal_entry_fetch", label="JournalEntry",
+        return await self._delete_confirmed(
+            JournalEntry, company_id, entity_id, label="JournalEntry"
         )
-
-        def _void():
-            url = "{0}/company/{1}/journalentry".format(client.api_url, client.company_id)
-            payload = {
-                "Id": str(je.Id),
-                "SyncToken": je.SyncToken,
-                "sparse": True,
-            }
-            params = {"operation": "update", "include": "void"}
-            response = client.post(url, _json.dumps(payload), params=params)
-            _require_void_ack(response, "journal entry", entity_id)
-            if isinstance(response, dict) and "JournalEntry" in response:
-                return JournalEntry.from_json(response["JournalEntry"])
-            return response
-
-        result = await asyncio.to_thread(_void)
-        if hasattr(result, "to_dict"):
-            return result.to_dict()
-        if isinstance(result, dict):
-            return result
-        return {"Id": str(entity_id), "status": "Voided"}
 
     # -------------------------------------------------------------------------
     # Purchase
