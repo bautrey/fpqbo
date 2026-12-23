@@ -70,6 +70,13 @@ class RefreshLock:
         # Refreshes that failed. A waiter that sees it move knows the one it
         # waited for failed, and need not repeat it.
         self.failures = 0
+        # Whether Intuit refused the token in the last of them.
+        self.refused = False
+
+    def failed(self, *, refused: bool) -> None:
+        """Record a failed refresh. Call it with the lock held."""
+        self.failures += 1
+        self.refused = refused
 
     def acquire(self, timeout: float = -1) -> bool:
         return self._lock.acquire(timeout=timeout)

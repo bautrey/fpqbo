@@ -629,7 +629,7 @@ def _refresh_locked(db, company: QboCompany) -> dict:
         logger.error(f"Token refresh failed for {company.code}: {e}", exc_info=True)
 
         # Requests queued on the lock fail with this one instead of repeating it.
-        refresh_lock(company.id).failures += 1
+        refresh_lock(company.id).failed(refused=is_dead_grant(e))
         if not is_dead_grant(e):
             raise  # Intuit never refused the token, so it is not expired
 

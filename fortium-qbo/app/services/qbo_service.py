@@ -903,15 +903,15 @@ class QBOService:
             if not due(company):
                 return False
             if lock.failures != failures:
-                if company.token_status != "active":  # just written by the one we waited for
+                if lock.refused:
                     raise _token_refused(company.code)
                 raise QboUnavailable(
                     f"A token refresh for {company.code} just failed. Try again shortly."
                 )
             try:
                 self._refresh_token(company)
-            except Exception:
-                lock.failures += 1
+            except Exception as e:
+                lock.failed(refused=isinstance(e, QboCompanyDisconnected))
                 raise
             return True
         finally:

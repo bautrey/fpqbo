@@ -850,6 +850,41 @@ def test_a_request_queued_behind_a_failed_manual_refresh_does_not_retry_it(world
     assert len(world.intuit.rejected) == 1
 
 
+@pytest.mark.parametrize("first", ["request", "manual"])
+def test_a_request_queued_behind_an_outage_is_not_told_to_reconnect(world, monkeypatch, first):
+    # The company was refused earlier. This refresh times out, which proves nothing.
+    from app.exceptions import QboUnavailable
+    from app.routers import qbo_oauth
+
+    with world.Session() as db:
+        db.get(QboCompany, 1).token_status = "refresh_failed"
+        db.commit()
+    tries = []
+
+    def _outage(self):
+        tries.append(1)
+        world.intuit.started.set()
+        time.sleep(0.5)
+        raise QboUnavailable("Intuit is not answering. Try again shortly.")
+
+    monkeypatch.setattr(world.intuit.AuthClient, "refresh", _outage)
+
+    def ahead():
+        if first == "manual":
+            qbo_oauth.refresh_company_token(SimpleNamespace(), 1)
+        else:
+            with pytest.raises(QboUnavailable):
+                _request_refresh(world)
+
+    holder = threading.Thread(target=ahead)
+    holder.start()
+    assert world.intuit.started.wait(5)
+    with pytest.raises(QboUnavailable):
+        _request_refresh(world)
+    holder.join(20)
+    assert len(tries) == 1, "the request did not wait"
+
+
 def test_two_callbacks_for_a_new_company_create_it_once(world, monkeypatch):
     # realm_id has no unique constraint, so nothing else stops the second insert.
     from app.routers import qbo_oauth
