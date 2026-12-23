@@ -19,7 +19,7 @@ from app.database import SessionLocal
 from app.exceptions import QboUnavailable
 from app.models import AdminUser
 from app.models.qbo_company import QboCompany
-from app.services.intuit_auth import AuthClient, refresh_lock
+from app.services.intuit_auth import AuthClient, is_dead_grant, refresh_lock
 from app.services.session_service import verify_session
 from app.utils.token_status import apply_token_expiries
 from app.utils.clock import utcnow
@@ -629,10 +629,9 @@ def _refresh_locked(db, company: QboCompany) -> dict:
 
         # Requests queued on the lock fail with this one instead of repeating it.
         refresh_lock(company.id).failures += 1
-        if isinstance(e, QboUnavailable):
+        if not is_dead_grant(e):
             raise  # Intuit never refused the token, so it is not expired
 
-        # Mark as expired if refresh fails
         company.token_status = "expired"
         db.commit()
 

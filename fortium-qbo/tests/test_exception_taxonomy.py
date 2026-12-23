@@ -179,15 +179,9 @@ def test_an_active_company_is_not_blocked():
 def test_a_failed_refresh_is_503_and_above_all_is_not_a_404(monkeypatch):
     """The status a real token expiry produces, which nothing covered before.
 
-    503, not 409. A review pass changed this to 409 "reconnect this company"
-    because the message says so, then a later pass established why that is
-    wrong: the `except Exception` catches ConnectionError, Timeout and Intuit
-    5xx alongside a genuinely dead grant, so 409 would page a human to
-    re-authorise a company whose authorization is fine.
-
-    Telling the two apart needs `_is_transient_qbo_error` at the raise site
-    and is filed separately. What matters here, and what this PR is for, is
-    that it is no longer a 404 claiming the company does not exist.
+    503, not 409, for anything but Intuit's own invalid_grant: a 409 would send
+    someone to reconnect a company whose authorization is fine. The dead grant
+    itself is covered in test_refresh_off_event_loop.py (#23).
     """
     company = SimpleNamespace(
         id=1, code="FOR-138", region="US", is_sandbox=False,
@@ -200,7 +194,7 @@ def test_a_failed_refresh_is_503_and_above_all_is_not_a_404(monkeypatch):
             pass
 
         def refresh(self):
-            raise RuntimeError("invalid_grant")
+            raise RuntimeError("connection reset")
 
     monkeypatch.setattr("app.services.qbo_service.AuthClient", _Boom)
     monkeypatch.setattr(
@@ -222,16 +216,15 @@ def test_a_failed_refresh_is_503_and_above_all_is_not_a_404(monkeypatch):
         "the defect this PR exists to fix: a broken token reading as a "
         "company that does not exist"
     )
-    assert "reconnect" in str(caught.value.detail).lower()
+    assert "reconnect" not in str(caught.value.detail).lower()
 
 
 def test_a_transient_refresh_failure_does_not_brick_the_company():
     """`refresh_failed` is deliberately not a terminal state.
 
-    `_refresh_token` sets it on ANY exception, including a transient Intuit
-    blip. Treating it as terminal would let one bad network moment lock a
-    company out until a human intervened, so these companies still get a
-    refresh attempt; only if that attempt fails do they get the 409.
+    Treating it as terminal would let one wrong refusal lock a company out
+    until a human intervened, so these companies still get a refresh attempt;
+    only if that attempt is refused do they get the 409.
     """
     assert "refresh_failed" not in RECONNECT_REQUIRED_STATUSES
     company = SimpleNamespace(id=1, code="FOR-138", token_status="refresh_failed")

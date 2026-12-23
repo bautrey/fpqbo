@@ -140,6 +140,16 @@ def test_health_answers_while_the_google_callback_waits_on_the_database(monkeypa
 # ---------------------------------------------------------------------------
 
 
+def dead_grant():
+    """What intuitlib raises when Intuit no longer accepts the refresh token."""
+    import requests
+    from intuitlib.exceptions import AuthClientError
+
+    response = requests.Response()
+    response.status_code, response._content = 400, b'{"error": "invalid_grant"}'
+    return AuthClientError(response)
+
+
 class _Intuit:
     """Intuit's token endpoint: each refresh token works once."""
 
@@ -167,7 +177,7 @@ class _Intuit:
                 with intuit.lock:
                     if self.refresh_token != intuit.live:
                         intuit.rejected.append(self.refresh_token)
-                        raise RuntimeError("invalid_grant")
+                        raise dead_grant()
                     intuit.refreshes += 1
                     intuit.live = f"r{intuit.refreshes}"
                     self.refresh_token = intuit.live
@@ -375,7 +385,7 @@ def test_a_shutdown_waits_for_a_background_refresh_to_save(world):
 
 
 def test_requests_queued_behind_a_failed_refresh_do_not_each_retry_it(world):
-    from app.exceptions import QboUnavailable
+    from app.exceptions import QboCompanyDisconnected
 
     world.intuit.live = "somebody else's"  # Intuit refuses the stored token
     refused = []
@@ -383,7 +393,7 @@ def test_requests_queued_behind_a_failed_refresh_do_not_each_retry_it(world):
     def run():
         try:
             _request_refresh(world)
-        except QboUnavailable as exc:
+        except QboCompanyDisconnected as exc:
             refused.append(exc)
 
     threads = [threading.Thread(target=run) for _ in range(4)]
@@ -683,6 +693,8 @@ def _token_endpoint(monkeypatch, answer):
         (_timed_out, "active", False),
         (_bad_gateway, "active", False),
         (_throttled, "active", False),
+        (_answers(401, b'{"error": "invalid_client"}'), "active", False),
+        (_answers(200, b"<html>not json"), "active", False),
         (_answers(400, b'{"error": "invalid_grant"}'), "expired", True),
     ],
 )
@@ -698,26 +710,77 @@ def test_a_manual_refresh_expires_the_company_only_when_intuit_refuses_the_token
 
 
 @pytest.mark.parametrize(
-    "answer, status, logged",
+    "answer, code, status, logged",
     [
-        (_timed_out, "active", "timed out"),
-        (_bad_gateway, "active", "bad gateway"),
-        (_throttled, "active", "slow down"),
-        (_answers(400, b'{"error": "invalid_grant"}'), "refresh_failed", "invalid_grant"),
+        (_timed_out, 503, "active", "timed out"),
+        (_bad_gateway, 503, "active", "bad gateway"),
+        (_throttled, 503, "active", "slow down"),
+        (_answers(401, b'{"error": "invalid_client"}'), 503, "active", "invalid_client"),
+        (_answers(200, b"<html>not json"), 503, "active", "Token refresh failed"),
+        (_answers(400, b'{"error": "invalid_grant"}'), 409, "refresh_failed", "invalid_grant"),
     ],
 )
 def test_a_request_marks_the_refresh_failed_only_when_intuit_refuses_the_token(
-    world, monkeypatch, caplog, answer, status, logged
+    world, monkeypatch, caplog, answer, code, status, logged
 ):
-    # The scheduler skips a refresh_failed company, so an outage must not set it.
-    from app.exceptions import QboUnavailable
+    from fastapi import HTTPException
 
     _token_endpoint(monkeypatch, answer)
-    with pytest.raises(QboUnavailable) as refused:
+    with pytest.raises(HTTPException) as refused:
         _request_refresh(world)
-    assert world.row().token_status == status
-    assert ("reconnect" in refused.value.detail) == (status == "refresh_failed")
+    assert (refused.value.status_code, world.row().token_status) == (code, status)
+    assert ("reconnect" in refused.value.detail) == (code == 409)
+    assert (ALERT in caplog.text) == (code == 409)
     assert logged in caplog.text and "SBX-1" in caplog.text
+
+
+ALERT = "QuickBooks connection needs reconnecting: company=SBX-1"
+
+
+@pytest.mark.parametrize("status", ["refresh_failed", "expired"])
+def test_the_scheduler_repeats_the_alert_until_someone_reconnects(
+    world, monkeypatch, caplog, status
+):
+    with world.Session() as db:
+        db.get(QboCompany, 1).token_status = status
+        db.commit()
+    _token_endpoint(monkeypatch, _answers(400, b'{"error": "invalid_grant"}'))
+
+    for _cycle in range(2):
+        caplog.clear()
+        _scheduled(world)
+        assert ALERT in caplog.text
+        assert min(r.levelno for r in caplog.records if ALERT in r.message) >= 30, "dropped (#45)"
+
+
+@pytest.mark.parametrize("refresh", [_scheduled, _refresh_all])
+@pytest.mark.parametrize("status", ["refresh_failed", "expired"])
+def test_a_company_whose_token_works_again_heals_itself(world, refresh, status):
+    with world.Session() as db:
+        db.get(QboCompany, 1).token_status = status
+        db.commit()
+
+    refresh(world)
+
+    assert (world.intuit.refreshes, world.row().token_status) == (1, "active")
+
+
+def test_a_failed_save_does_not_ask_for_a_reconnect(world, monkeypatch, caplog):
+    from sqlalchemy.orm import Session
+
+    from app.exceptions import QboUnavailable
+
+    def _commit(self):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(Session, "commit", _commit)
+    with pytest.raises(QboUnavailable) as failed:
+        _request_refresh(world)
+    monkeypatch.undo()
+
+    assert "reconnect" not in failed.value.detail
+    assert "database went away" in caplog.text and ALERT not in caplog.text
+    assert world.row().token_status == "active", "the scheduler must try it again"
 
 
 @pytest.mark.parametrize(
@@ -736,7 +799,7 @@ def test_the_callback_blames_the_code_only_when_intuit_refuses_it(
 
 
 def test_a_request_queued_behind_a_failed_manual_refresh_does_not_retry_it(world):
-    from app.exceptions import QboUnavailable
+    from app.exceptions import QboCompanyDisconnected
     from app.routers import qbo_oauth
 
     world.intuit.live = "somebody else's"  # Intuit refuses the stored token
@@ -745,7 +808,7 @@ def test_a_request_queued_behind_a_failed_manual_refresh_does_not_retry_it(world
     )
     manual.start()
     assert world.intuit.started.wait(5)
-    with pytest.raises(QboUnavailable):
+    with pytest.raises(QboCompanyDisconnected):
         _request_refresh(world)
     manual.join(20)
     assert len(world.intuit.rejected) == 1

@@ -47,6 +47,14 @@ class AuthClient(_IntuitAuthClient):
         return response
 
 
+def is_dead_grant(exc: Exception) -> bool:
+    """Intuit said the refresh token itself is no good. Only a reconnect fixes that.
+
+    Any other refusal (wrong app credentials, say) is not cured by reconnecting.
+    """
+    return isinstance(exc, AuthClientError) and b"invalid_grant" in (exc.content or b"")
+
+
 class RefreshLock:
     """Held by every writer of one company's tokens.
 
