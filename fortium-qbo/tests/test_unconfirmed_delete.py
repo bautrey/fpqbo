@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from quickbooks.exceptions import ObjectNotFoundException, QuickbooksException
 
 from app.dependencies.api_auth import verify_api_key
-from app.routers import bills, invoices, journal_entries
+from app.routers import bills, invoices, journal_entries, vendor_credits
 from app.services import qbo_service as mod
 from app.services.qbo_service import QBOService
 
@@ -52,15 +52,15 @@ class _Client:
     post = delete_object
 
 
-def _send(monkeypatch, module, path, client, method="DELETE"):
+def _send(monkeypatch, module, path, client, method="DELETE", body=None):
     svc = QBOService(db=None)
-    monkeypatch.setattr(svc, "_get_company", lambda cid: SimpleNamespace(id=cid))
+    monkeypatch.setattr(svc, "_get_company", lambda cid: SimpleNamespace(id=cid, code="T"))
     monkeypatch.setattr(svc, "_get_client", lambda company: client)
     app = FastAPI()
     app.include_router(module.router)
     app.dependency_overrides[verify_api_key] = lambda: None
     app.dependency_overrides[module._get_service] = lambda: svc
-    return TestClient(app).request(method, path, params={"company_id": 1})
+    return TestClient(app).request(method, path, params={"company_id": 1}, json=body)
 
 
 @pytest.mark.parametrize("module,entity,path", ROUTES)
@@ -122,6 +122,27 @@ def test_a_delete_that_fails_in_transit_is_sent_once_and_logged(
     assert res.status_code == 500, res.text
     assert client.calls == ["read", "delete"]
     assert "Error reading json response" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "module,entity,path,method,body",
+    [
+        (bills, "Bill", "/bills/71903", "POST", {"SyncToken": "3"}),
+        (journal_entries, "JournalEntry", "/journal-entries/71903/void", "POST", None),
+        (vendor_credits, "VendorCredit", "/vendor-credits/71903", "DELETE", None),
+    ],
+    ids=["bill-update", "journal-entry-void", "vendor-credit-delete"],
+)
+def test_every_lost_answer_is_a_503_and_is_logged(
+    monkeypatch, caplog, module, entity, path, method, body
+):
+    """#60: the bill update answered 200 "Updated". The other two logged nothing."""
+    with caplog.at_level(logging.ERROR, logger=mod.__name__):
+        res = _send(monkeypatch, module, path, _Client(entity), method, body)
+
+    assert res.status_code == 503, res.text
+    assert "unknown" in res.json()["detail"]
+    assert "71903" in caplog.text and "outcome unknown" in caplog.text
 
 
 @pytest.mark.parametrize(

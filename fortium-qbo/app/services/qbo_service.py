@@ -216,6 +216,7 @@ def _require_void_ack(ack: Any, label: str, entity_id: Any) -> None:
     as a fresh void. Never retried: a void is not idempotent.
     """
     if not ack:
+        logger.error("QBO %s %s void got no answer; outcome unknown", label, entity_id)
         raise QboUnavailable(
             f"QuickBooks answered the {label} {entity_id} void with a fault it "
             "did not describe, so whether it is voided is unknown. Re-read it "
@@ -2291,11 +2292,15 @@ class QBOService:
 
         logger.info(f"Updating Bill {bill_id} for company {company.code}")
         result = await asyncio.to_thread(_update)
+        if not result:
+            logger.error("QBO Bill %s update got no answer; outcome unknown", bill_id)
+            raise QboUnavailable(
+                f"QuickBooks sent no usable answer to the update of Bill {bill_id}, "
+                "so whether it was updated is unknown. Re-read it before retrying."
+            )
         if hasattr(result, "to_dict"):
             return result.to_dict()
-        if isinstance(result, dict):
-            return result
-        return {"Id": str(bill_id), "status": "Updated"}
+        return result
 
     async def create_bill(
         self, company_id: int, bill_data: dict[str, Any]
@@ -3457,8 +3462,9 @@ class QBOService:
         # credit is gone. An earlier cut answered 200 {"status": "Deleted"}
         # here, which invents the outcome rather than preserving it and tells
         # an operator reconciling a correction to stop looking at a credit that
-        # may still be in the books. Refuse instead; run_qbo_write logs it and
-        # answers 500.
+        # may still be in the books. Refuse with a 503 instead, and log it here:
+        # run_qbo_write passes it through unlogged.
+        logger.error("QBO VendorCredit %s delete got no answer; outcome unknown", entity_id)
         raise QboUnavailable(
             f"QuickBooks returned no usable response deleting VendorCredit "
             f"{entity_id}. It sent a Fault the SDK discarded, so whether the "
